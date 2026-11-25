@@ -1,0 +1,309 @@
+# Wrapper provenance of sub-resource array elements: denormalization puts
+# each aliased field back inside or outside the `properties` wrapper.
+cases:
+  - note: an unwrapped field takes its alias name
+    aliases_json: &k1 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].rawstatus", "defaultPath": "properties.rules[*].properties.rawstatus", "paths": [] },
+                { "name": "Test/widgets/rules[*].state", "defaultPath": "properties.rules[*].rawstatus", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "properties": {"rules": [{"rawstatus": 1}]}}
+    expected_normalized: {"type": "Test/widgets", "rules": [{"state": 1}]}
+    round_trip: true
+
+  - note: a wrapped and an unwrapped alias go back inside and outside the wrapper
+    aliases_json: *k1
+    input: {"type": "Test/widgets", "rules": [{"rawstatus": 1, "state": 2}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"rawstatus": 2, "properties": {"rawstatus": 1}}]}}
+
+  - note: a wrapped alias goes back inside the wrapper alone
+    aliases_json: *k1
+    input: {"type": "Test/widgets", "rules": [{"rawstatus": 1}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"properties": {"rawstatus": 1}}]}}
+
+  - note: an unwrapped field takes the name of the unwrapped alias
+    aliases_json: &k2 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].rawstatus", "defaultPath": "properties.rules[*].properties.rawstatus", "paths": [] },
+                { "name": "Test/widgets/rules[*].other", "defaultPath": "properties.rules[*].rawstatus", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "properties": {"rules": [{"rawstatus": 1}]}}
+    expected_normalized: {"type": "Test/widgets", "rules": [{"other": 1}]}
+    round_trip: true
+
+  - note: an unwrapped alias goes back outside the wrapper
+    aliases_json: *k2
+    input: {"type": "Test/widgets", "rules": [{"other": 1}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"rawstatus": 1}]}}
+    reverse_round_trip: true
+
+  - note: an unwrapped alias stays outside the wrapper when an array alias reads its ARM name inside
+    aliases_json: &k4 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].rawstatus", "defaultPath": "properties.rules[*].rawstatus", "paths": [] },
+                { "name": "Test/widgets/rules[*].other[*].code", "defaultPath": "properties.rules[*].properties.rawstatus[*].code", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "rules": [{"rawstatus": 1, "other": [{"label": "ready"}]}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"rawstatus": 1, "properties": {"other": [{"label": "ready"}]}}]}}
+    reverse_round_trip: true
+
+  - note: an unwrapped alias stays outside the wrapper when the only wrapped alias is indexed
+    aliases_json: &k5 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].rawstatus", "defaultPath": "properties.rules[*].rawstatus", "paths": [] },
+                { "name": "Test/widgets/rules[*].other[0].code", "defaultPath": "properties.rules[*].properties.rawstatus[0].code", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "rules": [{"rawstatus": 1, "other": [{"code": "x"}]}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"rawstatus": 1, "properties": {"other": [{"code": "x"}]}}]}}
+    reverse_round_trip: true
+
+  - note: an unwrapped array an alias reads outside the wrapper stays there
+    aliases_json: &k7 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].ips[*]", "defaultPath": "properties.rules[*].ips[*]", "paths": [] },
+                { "name": "Test/widgets/rules[*].x", "defaultPath": "properties.rules[*].properties.x", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "rules": [{"ips": [1]}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"ips": [1]}]}}
+    reverse_round_trip: true
+
+  - note: an element's own name wins over a wrapped alias of the same name
+    aliases_json: |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].name", "defaultPath": "properties.rules[*].properties.name", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "properties": {"rules": [{"name": "n", "properties": {"name": "m"}}]}}
+    expected_normalized: {"type": "Test/widgets", "rules": [{"name": "n"}]}
+
+  - note: the rest of an unwrapped field's ARM parent stays outside the wrapper
+    aliases_json: &k8 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].x", "defaultPath": "properties.rules[*].properties.x", "paths": [] },
+                { "name": "Test/widgets/rules[*].state", "defaultPath": "properties.rules[*].status.code", "paths": [] },
+                { "name": "Test/widgets/rules[*].ips[*]", "defaultPath": "properties.rules[*].rawips[*]", "paths": [] },
+                { "name": "Test/widgets/rules[*].b", "defaultPath": "properties.rules[*].a.c", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "properties": {"rules": [{"status": {"code": 1, "reason": "r"}}]}}
+    expected_normalized: {"type": "Test/widgets", "rules": [{"state": 1, "status": {"reason": "r"}}]}
+    round_trip: true
+
+  - note: an unwrapped array renamed from its ARM name stays outside the wrapper
+    aliases_json: *k8
+    input: {"type": "Test/widgets", "properties": {"rules": [{"rawips": ["a"]}]}}
+    expected_normalized: {"type": "Test/widgets", "rules": [{"rawips": ["a"]}]}
+    round_trip: true
+
+  - note: the emptied ARM parent of an unwrapped field stays outside the wrapper
+    aliases_json: *k8
+    input: {"type": "Test/widgets", "properties": {"rules": [{"a": {"c": 1}}]}}
+    expected_normalized: {"type": "Test/widgets", "rules": [{"a": {}, "b": 1}]}
+    round_trip: true
+
+  - note: a field a wrapped and an unwrapped alias both read goes back inside the wrapper with the wrapped alias's keys
+    aliases_json: &k9 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].cfg.a", "defaultPath": "properties.rules[*].properties.cfg.a", "paths": [] },
+                { "name": "Test/widgets/rules[*].cfg.b", "defaultPath": "properties.rules[*].cfg.b", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "properties": {"rules": [{"properties": {"cfg": {"a": 1}}}]}}
+    expected_normalized: {"type": "Test/widgets", "rules": [{"cfg": {"a": 1}}]}
+    round_trip: true
+
+  - note: a field a wrapped and an unwrapped alias both read stays outside the wrapper without the wrapped alias's keys
+    aliases_json: *k9
+    input: {"type": "Test/widgets", "rules": [{"cfg": {"b": 1}}, {"cfg": {"a": 1, "b": 2}}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"cfg": {"b": 1}}, {"properties": {"cfg": {"a": 1, "b": 2}}}]}}
+    reverse_round_trip: true
+
+  - note: an unwrapped field stays outside the wrapper when a wrapped alias of its name is renamed
+    aliases_json: |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].foo.a", "defaultPath": "properties.rules[*].foo.a", "paths": [] },
+                { "name": "Test/widgets/rules[*].foo.b", "defaultPath": "properties.rules[*].properties.bar.b", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "rules": [{"foo": {"a": 1, "b": 2}}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"foo": {"a": 1}, "properties": {"bar": {"b": 2}}}]}}
+
+  - note: a field a wrapped and an unwrapped alias both read stays outside the wrapper once the wrapped alias's renamed keys move
+    aliases_json: &k13 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].cfg.a", "defaultPath": "properties.rules[*].properties.cfg.z", "paths": [] },
+                { "name": "Test/widgets/rules[*].cfg.b", "defaultPath": "properties.rules[*].cfg.b", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "rules": [{"cfg": {"a": 1, "b": 2}}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"cfg": {"b": 2}, "properties": {"cfg": {"z": 1}}}]}}
+
+  - note: a field whose wrapped alias's renamed keys all move leaves no emptied object outside the wrapper
+    aliases_json: *k13
+    input: {"type": "Test/widgets", "properties": {"rules": [{"properties": {"cfg": {"z": 1}}}]}}
+    expected_normalized: {"type": "Test/widgets", "rules": [{"cfg": {"a": 1}}]}
+    round_trip: true
+
+  - note: a field whose wrapped aliases' renamed keys all move leaves no emptied object, keeping an empty object it held
+    aliases_json: |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/rules[*].cfg.a", "defaultPath": "properties.rules[*].properties.cfg.z", "paths": [] },
+                { "name": "Test/widgets/rules[*].cfg.c", "defaultPath": "properties.rules[*].properties.cfg.w", "paths": [] },
+                { "name": "Test/widgets/rules[*].cfg.d.e", "defaultPath": "properties.rules[*].properties.cfg.v", "paths": [] },
+                { "name": "Test/widgets/rules[*].cfg.b", "defaultPath": "properties.rules[*].cfg.b", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "rules": [{"cfg": {"a": 1, "c": 2, "d": {"e": 3}}}, {"cfg": {"a": 1, "m": {}}}, {"cfg": {}}]}
+    expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"properties": {"cfg": {"z": 1, "w": 2, "v": 3}}}, {"cfg": {"m": {}}, "properties": {"cfg": {"z": 1}}}, {"cfg": {}}]}}
+
+  - note: a data-plane field a wrapped and an unwrapped alias both read goes back inside the wrapper with the wrapped alias's keys
+    aliases_json: |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/sku.rules[*].cfg.a", "defaultPath": "sku.rules[*].properties.cfg.a", "paths": [] },
+                { "name": "Test/widgets/sku.rules[*].cfg.b", "defaultPath": "sku.rules[*].cfg.b", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    resource_type: "Test/widgets"
+    input: {"type": "Test.Data/widgets", "sku": {"rules": [{"cfg": {"a": 1}}, {"cfg": {"b": 2}}]}}
+    expected_denormalized: {"type": "Test.Data/widgets", "sku": {"rules": [{"properties": {"cfg": {"a": 1}}}, {"cfg": {"b": 2}}]}}
+    reverse_round_trip: true
+
+  - note: a nested array a wrapped and an unwrapped alias both read goes back inside the wrapper
+    aliases_json: &k10 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/x[*].y[*].z", "defaultPath": "properties.x[*].properties.y[*].properties.z", "paths": [] },
+                { "name": "Test/widgets/x[*].y[*].w", "defaultPath": "properties.x[*].y[*].properties.w", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "properties": {"x": [{"properties": {"y": [{"properties": {"z": 1}}]}}]}}
+    expected_normalized: {"type": "Test/widgets", "x": [{"y": [{"z": 1}]}]}
+    round_trip: true
+
+  - note: a nested array the unwrapped alias reads goes inside the wrapper, as an element holds no key that tells (known limitation)
+    aliases_json: *k10
+    input: {"type": "Test/widgets", "properties": {"x": [{"y": [{"properties": {"w": 1}}]}]}}
+    expected_normalized: {"type": "Test/widgets", "x": [{"y": [{"w": 1}]}]}
+    expected_round_trip: {"type": "Test/widgets", "properties": {"x": [{"properties": {"y": [{"properties": {"w": 1}}]}}]}}
+    round_trip: true
