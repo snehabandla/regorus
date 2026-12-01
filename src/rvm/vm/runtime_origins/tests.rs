@@ -1929,9 +1929,7 @@ fn g3_empty_and_undefined_documents_keep_values_and_partition_evaluations() -> R
                 )
             );
         } else {
-            assert!(origins
-                .iter()
-                .all(|origin| origin == &RuntimeOrigin::Unknown));
+            assert!(origins.iter().all(|saved| saved == &RuntimeOrigin::Unknown));
         }
     }
     Ok(())

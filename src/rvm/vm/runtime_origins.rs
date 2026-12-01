@@ -386,7 +386,7 @@ impl RegoVM {
             parent = &parent[component];
         }
         // Match ensure_object_at: an existing scalar or Undefined is not replaced.
-        if matches!(parent, &Value::Object(ref map) if !map.contains_key(key)) {
+        if matches!(*parent, Value::Object(ref map) if !map.contains_key(key)) {
             let member = self.explain.origins.computed();
             *origin = self.explain_document_member_origin(
                 core::mem::take(origin),
