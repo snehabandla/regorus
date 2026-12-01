@@ -531,6 +531,90 @@ fn lossy_numeric_residuals_fail_closed() -> anyhow::Result<()> {
 }
 
 #[test]
+fn nonfinite_native_residuals_fail_closed() -> anyhow::Result<()> {
+    use alloc::collections::BTreeMap;
+
+    for (rule, concrete_result) in [
+        ("allow if input.u == input.known", Value::Bool(true)),
+        (
+            "allow := false if input.u == input.known else := true",
+            Value::Bool(false),
+        ),
+    ] {
+        let policy = format!("package test\n{rule}");
+        for number in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            for known in [
+                Value::Number(number.into()),
+                Value::from(vec![Value::Number(number.into())]),
+            ] {
+                if !number.is_nan() {
+                    let mut ordinary = vm(&policy)?;
+                    ordinary.set_input(Value::from(BTreeMap::from([
+                        (Value::from("known"), known.clone()),
+                        (Value::from("u"), known.clone()),
+                    ])));
+                    assert_eq!(
+                        ordinary.execute_entry_point_by_name("data.test.allow")?,
+                        concrete_result
+                    );
+                }
+                let mut machine = vm(&policy)?;
+                machine.set_input(Value::from(BTreeMap::from([(
+                    Value::from("known"),
+                    known,
+                )])));
+                let mut settings = PartialEvalSettings::default();
+                settings.unknowns = keys(&["u"]);
+                machine.set_partial_eval_settings(settings);
+                let result = machine.partial_eval("data.test.allow")?;
+                assert_eq!(
+                    result.status,
+                    ResidualStatus::Unsupported,
+                    "{rule}, {number}"
+                );
+                assert!(result.residual_queries.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+fn lossless_wide_scheduling_stops_before_materializing_children() {
+    use alloc::collections::BTreeMap;
+
+    let array = Value::from(vec![Value::Null; 32_768]);
+    let object = Value::from(
+        (0..32_768)
+            .map(|index| (Value::from(index.to_string()), Value::Null))
+            .collect::<BTreeMap<_, _>>(),
+    );
+    for root in [&array, &object] {
+        let before = mimalloc::current_thread_allocation_stats().allocated;
+        let mut checkpoints = 0;
+        let mut scratch_bytes = 0;
+        let result = is_lossless(root, &mut || {
+            checkpoints += 1;
+            if checkpoints == 2 {
+                scratch_bytes = mimalloc::current_thread_allocation_stats().allocated - before;
+                return Err(VmError::CallRuleStackUnderflow { pc: 0 });
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(VmError::CallRuleStackUnderflow { pc: 0 })
+        ));
+        assert_eq!(checkpoints, 2);
+        assert!(
+            scratch_bytes < 4096,
+            "scheduled too many children before checking: {scratch_bytes} bytes"
+        );
+    }
+}
+
+#[test]
 fn numeric_residual_paths_preserve_object_key_identity() -> anyhow::Result<()> {
     use alloc::collections::BTreeMap;
 
