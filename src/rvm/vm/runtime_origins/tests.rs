@@ -1708,12 +1708,20 @@ fn g3_mixed_documents_preserve_cached_member_correspondence() -> Result<()> {
     )?)
     .clone();
     let left = g2_rule(&program, "data.t.left")?;
+    let right = g2_rule(&program, "data.t.right")?;
     let first = g3_lookup(&mut program, 1, &[r#""t""#])?;
     let cached = g3_lookup(&mut program, 2, &[r#""t""#])?;
+    // Virtual traversal uses synchronous calls even in suspendable mode.
+    // Warm both helper-bearing rules via normal dispatch; a cold nested
+    // suspendable call is an existing evaluator boundary, not an origin test.
     let mut instructions = vec![
         Instruction::CallRule {
             dest: 10,
             rule_index: left,
+        },
+        Instruction::CallRule {
+            dest: 11,
+            rule_index: right,
         },
         first,
         cached,
@@ -1740,12 +1748,14 @@ fn g3_mixed_documents_preserve_cached_member_correspondence() -> Result<()> {
                 recording,
             );
             vm.set_data(v(r#"{"t":{"base":[1]}}"#)?)?;
-            g2_execute(&mut vm)?;
+            g2_execute(&mut vm).with_context(|| {
+                alloc::format!("mixed document capture={recording}, mode={mode:?}")
+            })?;
             let expected = v(r#"{"base":[1],"left":[1],"right":[1],"r":[[1],[1]]}"#)?;
             for dest in [1, 2] {
                 assert_eq!(vm.get_register(dest)?, &expected);
             }
-            for dest in 3..=10 {
+            for dest in 3..=11 {
                 assert_eq!(vm.get_register(dest)?, &v("[1]")?);
             }
             assert!(vm.cache_hits >= 3);
