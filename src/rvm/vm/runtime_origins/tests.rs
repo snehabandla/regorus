@@ -416,9 +416,6 @@ fn overflowing_array_index_never_claims_a_nonexistent_source_slot() -> Result<()
         }
         assert_eq!(vm.get_register(1)?, &v("[]")?);
         let overflow_value = vm.get_register(2)?.clone();
-        #[cfg(target_pointer_width = "32")]
-        assert_eq!(overflow_value, v("[]")?);
-        #[cfg(target_pointer_width = "64")]
         assert_eq!(overflow_value, Value::Undefined);
         if recording {
             assert_eq!(Some(overflow_value), baseline);

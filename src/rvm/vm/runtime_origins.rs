@@ -57,8 +57,7 @@ impl RuntimeOrigin {
             }
             Value::Number(ref index) if matches!(container, &Value::Array(_)) => {
                 match index.as_u64() {
-                    // Value lookup historically casts to usize. Do not attribute
-                    // its truncated result to an unaddressable full-u64 slot.
+                    // Match the target's checked array lookup.
                     Some(index) if usize::try_from(index).is_ok() => PathSegment::Index(index),
                     _ => return Self::Unknown,
                 }
