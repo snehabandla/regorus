@@ -1649,12 +1649,7 @@ fn g3_virtual_direct_projections_keep_actual_rule_and_base_paths() -> Result<()>
     let mut completed = Vec::new();
     for recording in [false, true] {
         for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
-            let mut vm = g2_vm(
-                program.clone(),
-                v(r#"{"a":[1],"b":[1]}"#)?,
-                mode,
-                recording,
-            );
+            let mut vm = g2_vm(program.clone(), v(r#"{"a":[1],"b":[1]}"#)?, mode, recording);
             vm.set_data(v(r#"{"base":{"1":[1],"array":[1]}}"#)?)?;
             g2_execute(&mut vm)?;
             for dest in [1, 2, 3, 4] {
@@ -1741,12 +1736,7 @@ fn g3_mixed_documents_preserve_cached_member_correspondence() -> Result<()> {
     let mut completed = Vec::new();
     for recording in [false, true] {
         for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
-            let mut vm = g2_vm(
-                program.clone(),
-                v(r#"{"a":[1],"b":[1]}"#)?,
-                mode,
-                recording,
-            );
+            let mut vm = g2_vm(program.clone(), v(r#"{"a":[1],"b":[1]}"#)?, mode, recording);
             vm.set_data(v(r#"{"t":{"base":[1]}}"#)?)?;
             g2_execute(&mut vm).with_context(|| {
                 alloc::format!("mixed document capture={recording}, mode={mode:?}")
@@ -1779,7 +1769,10 @@ fn g3_mixed_documents_preserve_cached_member_correspondence() -> Result<()> {
                 vm.explain.origins.get(dest),
                 g3_data_source(
                     epoch,
-                    vec![PathSegment::Key("t".into()), PathSegment::Key("base".into())],
+                    vec![
+                        PathSegment::Key("t".into()),
+                        PathSegment::Key("base".into())
+                    ],
                 )
             );
         }
@@ -1847,9 +1840,13 @@ fn g3_empty_and_undefined_documents_keep_values_and_partition_evaluations() -> R
                 let expected = if !base_present {
                     v(r#"{"empty":[],"empty_package":{},"nested":{"p":[]},"p":[]}"#)?
                 } else if changed {
-                    v(r#"{"base":[3],"empty":[],"empty_package":{},"nested":{"base":[5],"p":[4]},"p":[2]}"#)?
+                    v(
+                        r#"{"base":[3],"empty":[],"empty_package":{},"nested":{"base":[5],"p":[4]},"p":[2]}"#,
+                    )?
                 } else {
-                    v(r#"{"base":[],"empty":[],"empty_package":{},"nested":{"base":[],"p":[]},"p":[]}"#)?
+                    v(
+                        r#"{"base":[],"empty":[],"empty_package":{},"nested":{"base":[],"p":[]},"p":[]}"#,
+                    )?
                 };
                 assert_eq!(vm.get_register(1)?, &expected);
                 assert_eq!(vm.get_register(2)?, &v(if changed { "[2]" } else { "[]" })?);
@@ -1889,7 +1886,10 @@ fn g3_empty_and_undefined_documents_keep_values_and_partition_evaluations() -> R
         assert_eq!(origin(4)?, &RuntimeOrigin::Unknown);
         if recording {
             assert!(matches!(origin(1)?, &RuntimeOrigin::Collection { .. }));
-            assert_eq!(origin(2)?, &source(epoch, vec![PathSegment::Key("a".into())]));
+            assert_eq!(
+                origin(2)?,
+                &source(epoch, vec![PathSegment::Key("a".into())])
+            );
             assert!(matches!(
                 origin(3)?,
                 &RuntimeOrigin::Computed { .. } | &RuntimeOrigin::Collection { .. }
@@ -1898,7 +1898,10 @@ fn g3_empty_and_undefined_documents_keep_values_and_partition_evaluations() -> R
                 origin(6)?,
                 &RuntimeOrigin::Computed { .. } | &RuntimeOrigin::Collection { .. }
             ));
-            assert_eq!(origin(7)?, &source(epoch, vec![PathSegment::Key("b".into())]));
+            assert_eq!(
+                origin(7)?,
+                &source(epoch, vec![PathSegment::Key("b".into())])
+            );
             if !base_present {
                 assert_eq!(origin(5)?, &RuntimeOrigin::Unknown);
                 assert_eq!(origin(8)?, &RuntimeOrigin::Unknown);
@@ -1908,7 +1911,10 @@ fn g3_empty_and_undefined_documents_keep_values_and_partition_evaluations() -> R
                 origin(5)?,
                 &g3_data_source(
                     epoch,
-                    vec![PathSegment::Key("docs".into()), PathSegment::Key("base".into())],
+                    vec![
+                        PathSegment::Key("docs".into()),
+                        PathSegment::Key("base".into())
+                    ],
                 )
             );
             assert_eq!(
@@ -1923,7 +1929,9 @@ fn g3_empty_and_undefined_documents_keep_values_and_partition_evaluations() -> R
                 )
             );
         } else {
-            assert!(origins.iter().all(|origin| origin == &RuntimeOrigin::Unknown));
+            assert!(origins
+                .iter()
+                .all(|origin| origin == &RuntimeOrigin::Unknown));
         }
     }
     Ok(())
@@ -2018,7 +2026,10 @@ fn g3_document_cache_cannot_recover_old_origins_after_recorder_replacement() -> 
                 vm.explain.origins.get(4),
                 g3_data_source(
                     epoch,
-                    vec![PathSegment::Key("t".into()), PathSegment::Key("base".into())],
+                    vec![
+                        PathSegment::Key("t".into()),
+                        PathSegment::Key("base".into())
+                    ],
                 )
             );
         } else {
