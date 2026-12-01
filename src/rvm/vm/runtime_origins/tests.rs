@@ -1588,6 +1588,436 @@ fn g2_accumulated_returns_and_cache_do_not_cross_capture_epochs() -> Result<()> 
     Ok(())
 }
 
+fn g3_lookup(program: &mut Program, dest: u8, path: &[&str]) -> Result<Instruction> {
+    let path_components = path
+        .iter()
+        .map(|component| g2_literal(program, component).map(LiteralOrRegister::Literal))
+        .collect::<Result<Vec<_>>>()?;
+    let params_index = program
+        .instruction_data
+        .add_virtual_data_document_lookup_params(
+            crate::rvm::instructions::VirtualDataDocumentLookupParams {
+                dest,
+                path_components,
+            },
+        );
+    Ok(Instruction::VirtualDataDocumentLookup { params_index })
+}
+
+fn g3_project(program: &mut Program, root: u8, dest: u8, path: &[&str]) -> Result<Instruction> {
+    let path_components = path
+        .iter()
+        .map(|component| g2_literal(program, component).map(LiteralOrRegister::Literal))
+        .collect::<Result<Vec<_>>>()?;
+    let params_index = program.instruction_data.add_chained_index_params(
+        crate::rvm::instructions::ChainedIndexParams {
+            dest,
+            root,
+            path_components,
+        },
+    );
+    Ok(Instruction::ChainedIndex { params_index })
+}
+
+fn g3_data_source(epoch: u64, segments: Vec<PathSegment>) -> RuntimeOrigin {
+    RuntimeOrigin::Source {
+        epoch,
+        path: ConcretePath::Captured {
+            root: PathRoot::Data,
+            segments,
+        },
+    }
+}
+
+#[test]
+#[allow(clippy::panic_in_result_fn)]
+fn g3_virtual_direct_projections_keep_actual_rule_and_base_paths() -> Result<()> {
+    let mut program =
+        (*compile("package t\nleft := input.a\nright := input.b\nr := [left,right]\n")?).clone();
+    let mut instructions = Vec::new();
+    for (dest, path) in [
+        (1, vec![r#""t""#, r#""left""#, "0"]),
+        (2, vec![r#""t""#, r#""right""#, "0"]),
+        (3, vec![r#""base""#, "1", "0"]),
+        (4, vec![r#""base""#, r#""array""#, "0"]),
+        (5, vec![r#""t""#, r#""left""#, "9"]),
+        (6, vec![r#""base""#, r#""absent""#]),
+    ] {
+        instructions.push(g3_lookup(&mut program, dest, &path)?);
+    }
+    let program = g2_driver(program, instructions);
+    let mut completed = Vec::new();
+    for recording in [false, true] {
+        for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+            let mut vm = g2_vm(
+                program.clone(),
+                v(r#"{"a":[1],"b":[1]}"#)?,
+                mode,
+                recording,
+            );
+            vm.set_data(v(r#"{"base":{"1":[1],"array":[1]}}"#)?)?;
+            g2_execute(&mut vm)?;
+            for dest in [1, 2, 3, 4] {
+                assert_eq!(vm.get_register(dest)?, &v("1")?);
+            }
+            for dest in [5, 6] {
+                assert_eq!(vm.get_register(dest)?, &Value::Undefined);
+            }
+            completed.push((recording, vm));
+        }
+    }
+    for (recording, vm) in completed {
+        if recording {
+            let epoch = vm.explain.origins.epoch;
+            for (dest, key) in [(1, "a"), (2, "b")] {
+                assert_eq!(
+                    vm.explain.origins.get(dest),
+                    source(
+                        epoch,
+                        vec![PathSegment::Key(key.into()), PathSegment::Index(0)]
+                    )
+                );
+            }
+            for (dest, key) in [(3, "1"), (4, "array")] {
+                assert_eq!(
+                    vm.explain.origins.get(dest),
+                    g3_data_source(
+                        epoch,
+                        vec![
+                            PathSegment::Key("base".into()),
+                            PathSegment::Key(key.into()),
+                            PathSegment::Index(0),
+                        ],
+                    )
+                );
+            }
+        }
+        for dest in [5, 6] {
+            assert_eq!(vm.explain.origins.get(dest), RuntimeOrigin::Unknown);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic_in_result_fn)]
+fn g3_mixed_documents_preserve_cached_member_correspondence() -> Result<()> {
+    let mut program = (*compile(
+        "package t\nid(x) := x\nleft := id(input.a)\nright := id(input.b)\n\
+         r := [left,right]\n",
+    )?)
+    .clone();
+    let left = g2_rule(&program, "data.t.left")?;
+    let first = g3_lookup(&mut program, 1, &[r#""t""#])?;
+    let cached = g3_lookup(&mut program, 2, &[r#""t""#])?;
+    let mut instructions = vec![
+        Instruction::CallRule {
+            dest: 10,
+            rule_index: left,
+        },
+        first,
+        cached,
+    ];
+    for (root, dest, path) in [
+        (1, 3, vec![r#""left""#]),
+        (1, 4, vec![r#""right""#]),
+        (1, 5, vec![r#""base""#]),
+        (2, 6, vec![r#""left""#]),
+        (2, 7, vec![r#""right""#]),
+        (2, 8, vec![r#""r""#, "0"]),
+        (2, 9, vec![r#""base""#]),
+    ] {
+        instructions.push(g3_project(&mut program, root, dest, &path)?);
+    }
+    let program = g2_driver(program, instructions);
+    let mut completed = Vec::new();
+    for recording in [false, true] {
+        for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+            let mut vm = g2_vm(
+                program.clone(),
+                v(r#"{"a":[1],"b":[1]}"#)?,
+                mode,
+                recording,
+            );
+            vm.set_data(v(r#"{"t":{"base":[1]}}"#)?)?;
+            g2_execute(&mut vm)?;
+            let expected = v(r#"{"base":[1],"left":[1],"right":[1],"r":[[1],[1]]}"#)?;
+            for dest in [1, 2] {
+                assert_eq!(vm.get_register(dest)?, &expected);
+            }
+            for dest in 3..=10 {
+                assert_eq!(vm.get_register(dest)?, &v("[1]")?);
+            }
+            assert!(vm.cache_hits >= 3);
+            assert_eq!(&vm.evaluated["t"]["left"][&Value::Undefined], &v("[1]")?);
+            completed.push((recording, vm));
+        }
+    }
+    for (recording, vm) in completed {
+        if !recording {
+            continue;
+        }
+        let epoch = vm.explain.origins.epoch;
+        for (dest, key) in [(3, "a"), (4, "b"), (6, "a"), (7, "b"), (8, "a")] {
+            assert_eq!(
+                vm.explain.origins.get(dest),
+                source(epoch, vec![PathSegment::Key(key.into())])
+            );
+        }
+        for dest in [5, 9] {
+            assert_eq!(
+                vm.explain.origins.get(dest),
+                g3_data_source(
+                    epoch,
+                    vec![PathSegment::Key("t".into()), PathSegment::Key("base".into())],
+                )
+            );
+        }
+        for dest in [1, 2] {
+            assert!(matches!(
+                vm.explain.origins.get(dest),
+                RuntimeOrigin::Collection { .. }
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic_in_result_fn)]
+fn g3_empty_and_undefined_documents_keep_values_and_partition_evaluations() -> Result<()> {
+    let mut engine = Engine::new();
+    for (name, policy) in [
+        ("entry.rego", "package t\nr := data.docs\n"),
+        (
+            "docs.rego",
+            "package docs\ndefault empty := []\np := input.a\nmissing := input.absent\n",
+        ),
+        ("nested.rego", "package docs.nested\np := input.b\n"),
+        ("empty.rego", "package docs.empty_package\n"),
+    ] {
+        engine.add_policy(name.into(), policy.into())?;
+    }
+    let compiled = engine.compile_with_entrypoint(&Rc::from("data.t.r"))?;
+    let mut program = (*Compiler::compile_from_policy(&compiled, &["data.t.r"])?).clone();
+    let document = g3_lookup(&mut program, 1, &[r#""docs""#])?;
+    let mut instructions = vec![document];
+    for (dest, path) in [
+        (2, vec![r#""p""#]),
+        (3, vec![r#""empty""#]),
+        (4, vec![r#""missing""#]),
+        (5, vec![r#""base""#]),
+        (6, vec![r#""empty_package""#]),
+        (7, vec![r#""nested""#, r#""p""#]),
+        (8, vec![r#""nested""#, r#""base""#]),
+    ] {
+        instructions.push(g3_project(&mut program, 1, dest, &path)?);
+    }
+    let program = g2_driver(program, instructions);
+    let mut completed = Vec::new();
+    for recording in [false, true] {
+        for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+            let mut vm = g2_vm(program.clone(), v(r#"{"a":[],"b":[]}"#)?, mode, recording);
+            let mut previous_epoch = None;
+            for state in 0..3 {
+                let base_present = state != 0;
+                let changed = state == 2;
+                if state == 1 {
+                    vm.set_data(v(r#"{"docs":{"base":[],"nested":{"base":[]}}}"#)?)?;
+                }
+                if changed {
+                    vm.set_input(v(r#"{"a":[2],"b":[4]}"#)?);
+                    vm.set_data(v(r#"{"docs":{"base":[3],"nested":{"base":[5]}}}"#)?)?;
+                }
+                g2_execute(&mut vm)?;
+                if let Some(previous_epoch) = previous_epoch {
+                    assert_ne!(vm.explain.origins.epoch, previous_epoch);
+                }
+                previous_epoch = Some(vm.explain.origins.epoch);
+                let expected = if !base_present {
+                    v(r#"{"empty":[],"empty_package":{},"nested":{"p":[]},"p":[]}"#)?
+                } else if changed {
+                    v(r#"{"base":[3],"empty":[],"empty_package":{},"nested":{"base":[5],"p":[4]},"p":[2]}"#)?
+                } else {
+                    v(r#"{"base":[],"empty":[],"empty_package":{},"nested":{"base":[],"p":[]},"p":[]}"#)?
+                };
+                assert_eq!(vm.get_register(1)?, &expected);
+                assert_eq!(vm.get_register(2)?, &v(if changed { "[2]" } else { "[]" })?);
+                assert_eq!(vm.get_register(3)?, &v("[]")?);
+                assert_eq!(vm.get_register(4)?, &Value::Undefined);
+                let base = if !base_present {
+                    Value::Undefined
+                } else {
+                    v(if changed { "[3]" } else { "[]" })?
+                };
+                assert_eq!(vm.get_register(5)?, &base);
+                assert_eq!(vm.get_register(6)?, &v("{}")?);
+                assert_eq!(vm.get_register(7)?, &v(if changed { "[4]" } else { "[]" })?);
+                let nested_base = if !base_present {
+                    Value::Undefined
+                } else {
+                    v(if changed { "[5]" } else { "[]" })?
+                };
+                assert_eq!(vm.get_register(8)?, &nested_base);
+                completed.push((
+                    recording,
+                    base_present,
+                    vm.explain.origins.epoch,
+                    (1..=8)
+                        .map(|dest| vm.explain.origins.get(dest))
+                        .collect::<Vec<_>>(),
+                ));
+            }
+        }
+    }
+    for (recording, base_present, epoch, origins) in completed {
+        let origin = |dest: usize| {
+            origins
+                .get(dest.saturating_sub(1))
+                .context("fixture document origin")
+        };
+        assert_eq!(origin(4)?, &RuntimeOrigin::Unknown);
+        if recording {
+            assert!(matches!(origin(1)?, &RuntimeOrigin::Collection { .. }));
+            assert_eq!(origin(2)?, &source(epoch, vec![PathSegment::Key("a".into())]));
+            assert!(matches!(
+                origin(3)?,
+                &RuntimeOrigin::Computed { .. } | &RuntimeOrigin::Collection { .. }
+            ));
+            assert!(matches!(
+                origin(6)?,
+                &RuntimeOrigin::Computed { .. } | &RuntimeOrigin::Collection { .. }
+            ));
+            assert_eq!(origin(7)?, &source(epoch, vec![PathSegment::Key("b".into())]));
+            if !base_present {
+                assert_eq!(origin(5)?, &RuntimeOrigin::Unknown);
+                assert_eq!(origin(8)?, &RuntimeOrigin::Unknown);
+                continue;
+            }
+            assert_eq!(
+                origin(5)?,
+                &g3_data_source(
+                    epoch,
+                    vec![PathSegment::Key("docs".into()), PathSegment::Key("base".into())],
+                )
+            );
+            assert_eq!(
+                origin(8)?,
+                &g3_data_source(
+                    epoch,
+                    vec![
+                        PathSegment::Key("docs".into()),
+                        PathSegment::Key("nested".into()),
+                        PathSegment::Key("base".into()),
+                    ],
+                )
+            );
+        } else {
+            assert!(origins.iter().all(|origin| origin == &RuntimeOrigin::Unknown));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::panic_in_result_fn)]
+fn g3_document_cache_cannot_recover_old_origins_after_recorder_replacement() -> Result<()> {
+    let mut program = (*compile("package t\np := input.a\nr := p\n")?).clone();
+    let first = g3_lookup(&mut program, 1, &[r#""t""#])?;
+    let cached = g3_lookup(&mut program, 2, &[r#""t""#])?;
+    let p = g3_project(&mut program, 2, 3, &[r#""p""#])?;
+    let base = g3_project(&mut program, 2, 4, &[r#""base""#])?;
+    let id = g2_literal(&mut program, r#""after-document""#)?;
+    let program = g2_driver(
+        program,
+        vec![
+            first,
+            Instruction::LoadTrue { dest: 13 },
+            Instruction::Load {
+                dest: 14,
+                literal_idx: id,
+            },
+            Instruction::HostAwait {
+                dest: 12,
+                arg: 13,
+                id: 14,
+            },
+            cached,
+            p,
+            base,
+        ],
+    );
+    let mut completed = Vec::new();
+    for recording in [false, true] {
+        for mode in [ExecutionMode::RunToCompletion, ExecutionMode::Suspendable] {
+            for replace in [false, true] {
+                if mode == ExecutionMode::RunToCompletion && replace {
+                    continue;
+                }
+                let mut vm = g2_vm(program.clone(), v(r#"{"a":[1]}"#)?, mode, recording);
+                vm.set_data(v(r#"{"t":{"base":[1]}}"#)?)?;
+                if mode == ExecutionMode::RunToCompletion {
+                    vm.set_host_await_responses([(
+                        v(r#""after-document""#)?,
+                        vec![Value::Bool(true)],
+                    )]);
+                    g2_execute(&mut vm)?;
+                } else {
+                    vm.execute_entry_point_by_index(0)?;
+                    assert_eq!(
+                        vm.get_host_await_identifier(),
+                        Some(&v(r#""after-document""#)?)
+                    );
+                    let old_epoch = vm.explain.origins.epoch;
+                    if replace {
+                        vm.set_explanation_recorder(Box::new(Recorder));
+                    }
+                    vm.resume(Some(Value::Bool(true)))?;
+                    assert!(
+                        matches!(vm.execution_state(), ExecutionState::Completed { result } if result == &Value::Bool(true))
+                    );
+                    if replace {
+                        assert_ne!(vm.explain.origins.epoch, old_epoch);
+                    }
+                }
+                let expected = v(r#"{"base":[1],"p":[1],"r":[1]}"#)?;
+                for dest in [1, 2] {
+                    assert_eq!(vm.get_register(dest)?, &expected);
+                }
+                for dest in [3, 4] {
+                    assert_eq!(vm.get_register(dest)?, &v("[1]")?);
+                }
+                assert!(vm.cache_hits >= 2);
+                assert!(vm.explain.origins.windows.is_empty());
+                completed.push((recording, replace, vm));
+            }
+        }
+    }
+    for (recording, replace, vm) in completed {
+        let epoch = vm.explain.origins.epoch;
+        assert_eq!(
+            vm.explain.origins.get(3),
+            if recording && !replace {
+                source(epoch, vec![PathSegment::Key("a".into())])
+            } else {
+                RuntimeOrigin::Unknown
+            }
+        );
+        if recording || replace {
+            assert_eq!(
+                vm.explain.origins.get(4),
+                g3_data_source(
+                    epoch,
+                    vec![PathSegment::Key("t".into()), PathSegment::Key("base".into())],
+                )
+            );
+        } else {
+            assert!(vm.explain.origins.registers.is_empty());
+        }
+    }
+    Ok(())
+}
+
 fn contains_key(origins: &[RuntimeOrigin], key: &str) -> bool {
     origins.iter().any(|origin| {
         matches!(origin,
