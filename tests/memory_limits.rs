@@ -2783,7 +2783,8 @@ fn partial_eval_warning_is_in_the_memory_budget() {
         let mut vm = partial_eval_vm(source, "p".repeat(filename_len));
         vm.set_input(Value::new_object());
         let mut settings = PartialEvalSettings::default();
-        settings.unknowns = vec![UnknownPath::input_keys(["foo"])];
+        // A prefix guard remains unsupported when direct guards become residuals.
+        settings.unknowns = vec![UnknownPath::input_keys(["foo", "bar"])];
         vm.set_partial_eval_settings(settings);
         vm.set_memory_budget_config(Some(MemoryBudgetConfig {
             limit: NonZeroU64::new(64 * 1024).unwrap(),
@@ -2809,6 +2810,49 @@ fn partial_eval_warning_is_in_the_memory_budget() {
         assert_eq!(report.status, ResidualStatus::Unsupported);
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].len() >= filename_len);
+    }
+}
+
+#[cfg(feature = "explanations")]
+#[test]
+fn partial_eval_residual_rendering_is_in_the_memory_budget() {
+    use regorus::explain::{ExplainError, PartialEvalSettings, ResidualStatus, UnknownPath};
+    use std::collections::BTreeMap;
+
+    let _guard = LimitGuard::lock();
+    let mut deep = Value::Null;
+    for _ in 0..16_384 {
+        deep = Value::from(vec![deep]);
+    }
+    for (known, limit) in [
+        (deep, 256 * 1024),
+        (Value::from("x".repeat(128 * 1024)), 224 * 1024),
+    ] {
+        let mut vm = partial_eval_vm(
+            "package test\nallow if input.u == input.known",
+            "p.rego".into(),
+        );
+        vm.set_input(Value::from(BTreeMap::from([(Value::from("known"), known)])));
+        let mut settings = PartialEvalSettings::default();
+        settings.unknowns = vec![UnknownPath::input_keys(["u"])];
+        vm.set_partial_eval_settings(settings);
+        vm.set_memory_budget_config(Some(MemoryBudgetConfig {
+            limit: NonZeroU64::new(limit).unwrap(),
+        }));
+        let report = vm.partial_eval("data.test.allow");
+        assert!(
+            matches!(
+                &report,
+                Err(ExplainError::Vm(VmError::MemoryBudgetExceeded { .. }))
+            ),
+            "limit={limit}, outcome={:?}",
+            report.as_ref().map(|result| result.status)
+        );
+        vm.set_memory_budget_config(None);
+        assert_eq!(
+            vm.partial_eval("data.test.allow").unwrap().status,
+            ResidualStatus::Exact
+        );
     }
 }
 
@@ -2991,7 +3035,7 @@ fn partial_eval_temporary_lookup_peak_is_accounted() {
 fn partial_eval_temporary_path_rendering_peak_is_accounted() {
     use regorus::explain::{ExplainError, PartialEvalSettings, UnknownPath};
 
-    for key in ["λ\"\\\n".into(), "x".repeat(20 * 1024)] {
+    for key in ["λ\"\\\n".into(), ".".repeat(20 * 1024)] {
         std::thread::spawn(move || {
             let guard = LimitGuard::lock();
             let mut vm = partial_eval_temporary_vm(None);
