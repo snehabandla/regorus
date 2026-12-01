@@ -5,8 +5,10 @@
 //! Computed identities say nothing about causal inputs. Constructed members
 //! retain only independently captured correspondence, with immutable aliases.
 //! Helpers carry actual argument and selected-result origins; rule-cache entries
-//! retain the origin paired with their stored value. Virtual-data projections
-//! remain unknown; equal values and allocation addresses never supply identity.
+//! retain the origin paired with their stored value. Virtual documents overlay
+//! actual rule/member origins on base-data paths, including cached contributions
+//! and newly created packages. Equal values and addresses never supply identity.
+//! Materialization retains its existing synchronous evaluator semantics.
 //!
 //! Direct input/data paths share identity only within a capture epoch.
 //! Evaluation initialization, abort, program/source replacement and recorder
@@ -267,7 +269,7 @@ impl RuntimeOrigins {
         }
     }
 
-    const fn source(&self, root: PathRoot) -> RuntimeOrigin {
+    pub(super) const fn source(&self, root: PathRoot) -> RuntimeOrigin {
         if self.exhausted {
             RuntimeOrigin::Unknown
         } else {
@@ -281,7 +283,7 @@ impl RuntimeOrigins {
         }
     }
 
-    const fn computed(&mut self) -> RuntimeOrigin {
+    pub(super) const fn computed(&mut self) -> RuntimeOrigin {
         if self.exhausted {
             return RuntimeOrigin::Unknown;
         }
@@ -341,6 +343,59 @@ impl RegoVM {
             instance,
             snapshot,
         })
+    }
+
+    #[cold]
+    pub(super) fn explain_document_member_origin(
+        &mut self,
+        mut previous: RuntimeOrigin,
+        document: &Value,
+        path: &[Value],
+        mut member: RuntimeOrigin,
+    ) -> Result<RuntimeOrigin> {
+        self.memory_check()?;
+        let mut parents = Vec::with_capacity(path.len());
+        let mut container = document;
+        for key in path {
+            self.execution_timer_tick(1)?;
+            let child = previous.indexed(container, key);
+            parents.push((previous, key.clone()));
+            previous = child;
+            container = &container[key];
+        }
+        self.memory_check()?;
+        while let Some((parent, key)) = parents.pop() {
+            member = self.explain_member_origin(parent, key, member, false)?;
+        }
+        Ok(member)
+    }
+
+    #[cold]
+    pub(super) fn explain_document_package_origin(
+        &mut self,
+        origin: &mut RuntimeOrigin,
+        document: &Value,
+        path: &[Value],
+    ) -> Result<()> {
+        let Some((key, parent_path)) = path.split_last() else {
+            return Ok(());
+        };
+        let mut parent = document;
+        for component in parent_path {
+            self.execution_timer_tick(1)?;
+            parent = &parent[component];
+        }
+        // Match ensure_object_at: an existing scalar or Undefined is not replaced.
+        if matches!(parent, &Value::Object(ref map) if !map.contains_key(key)) {
+            let member = self.explain.origins.computed();
+            *origin = self.explain_document_member_origin(
+                core::mem::take(origin),
+                document,
+                path,
+                member,
+            )?;
+        }
+        Ok(())
     }
 
     #[cold]
