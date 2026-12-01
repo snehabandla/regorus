@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 use crate::value::Object;
 use crate::Value;
 
-use super::super::obj_map::{obj_key_ci, set_nested, take_dotted_path_obj, val_str, ObjMap};
+use super::super::obj_map::{
+    obj_key_ci, set_nested, take_dotted_path_obj, val_str, ObjMap, ROOT_FIELDS,
+};
 use super::super::types::{ElementFields, ResolvedEntry};
 use super::casing::restore_casing;
 
@@ -157,6 +159,10 @@ pub fn rewrap_sub_resource_arrays(
     // are different arrays, so group by the keys actually in the output.
     let mut targets: BTreeMap<(bool, Vec<String>), BTreeMap<&str, ElementFields>> = BTreeMap::new();
     for sub_array_path in sub_arrays {
+        // The normalizer copies `tags` and `identity` without flattening.
+        if matches!(sub_array_path.split('.').next(), Some("tags" | "identity")) {
+            continue;
+        }
         let fields = cx.fields.get(sub_array_path).cloned().unwrap_or_default();
         let (at_root, keys) = written_keys(sub_array_path, cx);
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -274,7 +280,11 @@ fn written_keys(sub_array_path: &str, cx: &Context<'_>) -> (bool, Vec<String>) {
             keys.extend(restore(rest));
             (at_root, keys)
         }
-        None => (cx.is_data_plane, restore(&names)),
+        // Phase 2a writes root fields (`sku`) at the root.
+        None => {
+            let root = ROOT_FIELDS.iter().any(|f| f.eq_ignore_ascii_case(first));
+            (cx.is_data_plane || root, restore(&names))
+        }
     }
 }
 

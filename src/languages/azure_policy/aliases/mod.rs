@@ -493,6 +493,11 @@ fn compute_aggregates_for_version(
     let mut renames_norm: Vec<(String, String)> = Vec::new();
     let mut renames_denorm: Vec<(String, String)> = Vec::new();
     let mut element_fields: BTreeMap<String, ElementFields> = BTreeMap::new();
+    // The normalizer copies `tags` and `identity` without flattening.
+    let flattened_array = |name: &str| {
+        sub_resource_arrays.contains(name)
+            && !matches!(name.split('.').next(), Some("tags" | "identity"))
+    };
     // First keys read inside each flattened array's wrapper.
     let mut wrapped_firsts: BTreeMap<String, BTreeMap<String, BTreeSet<Vec<String>>>> =
         BTreeMap::new();
@@ -550,7 +555,7 @@ fn compute_aggregates_for_version(
             else {
                 break;
             };
-            if !sub_resource_arrays.contains(&element_array) {
+            if !flattened_array(&element_array) {
                 continue;
             }
             let arm = arm_parts.get(level);
@@ -614,7 +619,7 @@ fn compute_aggregates_for_version(
                     .map(String::as_str)
                     .collect::<Vec<_>>()
                     .join(".");
-                let flattened = sub_resource_arrays.contains(&array_name);
+                let flattened = flattened_array(&array_name);
                 let arm_leaf = if flattened {
                     arm_leaf_raw.without_flattened_wrapper()
                 } else {
@@ -650,7 +655,7 @@ fn compute_aggregates_for_version(
                             |((short, arm), keys)| {
                                 let arm = if prefix.is_empty() {
                                     (!arm.has_flattened_wrapper()).then_some(arm.segments)
-                                } else if sub_resource_arrays.contains(&prefix) {
+                                } else if flattened_array(&prefix) {
                                     Some(arm.without_flattened_wrapper())
                                 } else {
                                     Some(arm.segments)

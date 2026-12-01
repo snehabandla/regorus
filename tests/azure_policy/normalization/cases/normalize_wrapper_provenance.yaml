@@ -57,6 +57,38 @@ cases:
     expected_denormalized: {"type": "Test/widgets", "properties": {"rules": [{"rawstatus": 1}]}}
     reverse_round_trip: true
 
+  - note: a wrapped field of an array under a root field takes its alias name
+    aliases_json: &k3 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/sku.rules[*].rawstatus", "defaultPath": "sku.rules[*].rawstatus", "paths": [] },
+                { "name": "Test/widgets/sku.rules[*].other", "defaultPath": "sku.rules[*].properties.rawstatus", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "sku": {"rules": [{"properties": {"rawstatus": 1}}]}}
+    expected_normalized: {"type": "Test/widgets", "sku": {"rules": [{"other": 1}]}}
+    round_trip: true
+
+  - note: an unwrapped alias of an array under a root field stays outside the wrapper
+    aliases_json: *k3
+    input: {"type": "Test/widgets", "sku": {"rules": [{"rawstatus": 1}]}}
+    expected_denormalized: {"type": "Test/widgets", "sku": {"rules": [{"rawstatus": 1}]}}
+
+  - note: a data-plane wrapped field of an array under a root field goes back inside the wrapper
+    aliases_json: *k3
+    resource_type: "Test/widgets"
+    input: {"type": "Test.Data/widgets", "sku": {"rules": [{"other": 1}]}}
+    expected_denormalized: {"type": "Test.Data/widgets", "sku": {"rules": [{"properties": {"rawstatus": 1}}]}}
+    reverse_round_trip: true
+
   - note: an unwrapped alias stays outside the wrapper when an array alias reads its ARM name inside
     aliases_json: &k4 |
       [
@@ -168,6 +200,78 @@ cases:
     input: {"type": "Test/widgets", "properties": {"rules": [{"a": {"c": 1}}]}}
     expected_normalized: {"type": "Test/widgets", "rules": [{"a": {}, "b": 1}]}
     round_trip: true
+
+  - note: arrays under identity are not re-wrapped, as they are not flattened
+    aliases_json: &k11 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/identity.items[*].x", "defaultPath": "identity.items[*].properties.x", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "identity": {"items": [{"properties": {"x": 1}}]}}
+    expected_normalized: {"type": "Test/widgets", "identity": {"items": [{"properties": {"x": 1}}]}}
+    round_trip: true
+
+  - note: arrays under tags are not re-wrapped, as they are not flattened
+    aliases_json: |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/tags.items[*].x", "defaultPath": "tags.items[*].properties.x", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    input: {"type": "Test/widgets", "tags": {"items": [{"properties": {"x": 1}}]}}
+    expected_normalized: {"type": "Test/widgets", "tags": {"items": [{"properties": {"x": 1}}]}}
+    round_trip: true
+
+  - note: data-plane arrays under identity are not re-wrapped, as they are not flattened
+    aliases_json: *k11
+    resource_type: "Test/widgets"
+    input: {"type": "Test.Data/widgets", "identity": {"items": [{"properties": {"x": 1}}]}}
+    expected_normalized: {"type": "Test.Data/widgets", "identity": {"items": [{"properties": {"x": 1}}]}}
+    round_trip: true
+
+  - note: a data-plane field of an array under identity keeps its alias name, as the array is not flattened
+    aliases_json: &k12 |
+      [
+        {
+          "namespace": "Test",
+          "resourceTypes": [
+            {
+              "resourceType": "widgets",
+              "aliases": [
+                { "name": "Test/widgets/identity.items[*].x", "defaultPath": "identity.items[*].properties.x", "paths": [] },
+                { "name": "Test/widgets/identity.items[*].y", "defaultPath": "identity.items[*].z", "paths": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    resource_type: "Test/widgets"
+    input: {"type": "Test.Data/widgets", "identity": {"items": [{"z": 1, "properties": {"x": 2}}]}}
+    expected_normalized: {"type": "Test.Data/widgets", "identity": {"items": [{"y": 1, "properties": {"x": 2}}]}}
+    round_trip: true
+
+  - note: a data-plane unwrapped field of an array under a root field stays outside the wrapper
+    aliases_json: *k3
+    resource_type: "Test/widgets"
+    input: {"type": "Test.Data/widgets", "sku": {"rules": [{"rawstatus": 1}]}}
+    expected_denormalized: {"type": "Test.Data/widgets", "sku": {"rules": [{"rawstatus": 1}]}}
 
   - note: a field a wrapped and an unwrapped alias both read goes back inside the wrapper with the wrapped alias's keys
     aliases_json: &k9 |
