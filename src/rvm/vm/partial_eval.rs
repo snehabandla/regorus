@@ -6,7 +6,8 @@
 //!
 //! The shadow covers the registers of one frame: the bodies of the queried
 //! rule, or the entry code when the query is not a single rule reference.
-//! Only indexing and `Move` understand tainted registers. Any other read of
+//! Indexing, `Move`, comparisons with known values and guards understand
+//! tainted registers. Any other read of
 //! a tainted register, or a read of an unknown root outside the frame, makes
 //! the result `Unsupported`, so constructs not handled here fail closed.
 //! Chained indexing may inspect skipped keys to distinguish known siblings
@@ -27,11 +28,13 @@ use super::errors::{Result, VmError};
 use super::execution_model::ExecutionMode;
 use super::machine::RegoVM;
 use crate::explain::{
-    ExplainError, PartialEvalResult, PartialEvalSettings, PathSegment, ResidualStatus, RuleKind,
-    UnknownRoot,
+    ExplainError, Operator, PartialEvalResult, PartialEvalSettings, PathSegment,
+    ResidualAlternativeStatus, ResidualCondition, ResidualKind, ResidualQuery, ResidualStatus,
+    RuleKind, SourceLocation, UnknownRoot,
 };
-use crate::rvm::instructions::{Instruction, LiteralOrRegister};
-use crate::rvm::program::Program;
+use crate::number::Number;
+use crate::rvm::instructions::{GuardMode, Instruction, LiteralOrRegister};
+use crate::rvm::program::{Program, RuleType};
 use crate::value::Value;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -51,19 +54,37 @@ enum Class {
 }
 
 #[derive(Debug, Clone)]
+struct Cond {
+    kind: ResidualKind,
+    op: Option<Operator>,
+    path: Path,
+    value: Option<Value>,
+    pc: usize,
+}
+
+#[derive(Debug, Clone)]
 enum Taint {
     /// A strict prefix of an unknown path: the register holds the supplied
     /// part, which is incomplete.
     Prefix(Path),
     /// At or under an unknown path. `used` is set when a site consumes it.
     Unknown { path: Path, used: bool },
+    /// The outcome of a supported comparison; the register holds `true`.
+    Cond { cond: Box<Cond>, used: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Reason {
     OutsideFrame,
     Unconstrained,
+    NotJson,
+    StrictCompare,
+    ContextResidual,
+    NotRuleQuery,
+    RuleShape,
     RuleValue,
+    BodyError,
+    Budget,
 }
 
 /// Partial evaluation state for one evaluation.
@@ -72,9 +93,12 @@ pub(super) struct PeState {
     input_has_unknowns: bool,
     context_has_unknowns: bool,
     unknowns: Vec<Path>,
+    max_conditions: usize,
     /// Register stack depth of the shadowed frame.
     frame_depth: usize,
     shadow: BTreeMap<u8, Taint>,
+    attempt: Vec<Cond>,
+    committed: Vec<(Vec<Cond>, Value)>,
     unsupported: Option<(Reason, usize)>,
     /// `pc + 1` of the first other read of a tainted register, or 0.
     read_pc: AtomicUsize,
@@ -134,8 +158,26 @@ impl PeState {
     }
 
     fn mark_used(&mut self, reg: u8) {
-        if let Some(&mut Taint::Unknown { ref mut used, .. }) = self.shadow.get_mut(&reg) {
-            *used = true;
+        if let Some(taint) = self.shadow.get_mut(&reg) {
+            match *taint {
+                Taint::Unknown { ref mut used, .. } | Taint::Cond { ref mut used, .. } => {
+                    *used = true;
+                }
+                Taint::Prefix(_) => {}
+            }
+        }
+    }
+
+    fn record(&mut self, cond: Cond) {
+        if self.frame_depth == 0 {
+            self.flag(Reason::NotRuleQuery, cond.pc);
+        } else if cond.path.0 != UnknownRoot::Input {
+            self.flag(Reason::ContextResidual, cond.pc);
+        }
+        if self.attempt.len() >= self.max_conditions {
+            self.flag(Reason::Budget, cond.pc);
+        } else {
+            self.attempt.push(cond);
         }
     }
 
@@ -147,22 +189,29 @@ impl PeState {
 }
 
 impl Taint {
-    fn path(&self) -> (Class, Path) {
+    fn path(&self) -> Option<(Class, Path)> {
         match *self {
-            Self::Prefix(ref path) => (Class::Prefix, path.clone()),
-            Self::Unknown { ref path, .. } => (Class::Unknown, path.clone()),
+            Self::Prefix(ref path) => Some((Class::Prefix, path.clone())),
+            Self::Unknown { ref path, .. } => Some((Class::Unknown, path.clone())),
+            Self::Cond { .. } => None,
         }
     }
 }
 
 const fn is_unused(taint: &Taint) -> bool {
-    matches!(*taint, Taint::Unknown { used: false, .. })
+    matches!(
+        *taint,
+        Taint::Unknown { used: false, .. } | Taint::Cond { used: false, .. }
+    )
 }
 
 fn segment(key: &Value) -> Option<PathSegment> {
     match *key {
         Value::String(ref s) => Some(PathSegment::Key(s.to_string())),
-        Value::Number(ref n) => n.as_u64().map(PathSegment::Index),
+        Value::Number(ref n) => n
+            .as_u64()
+            .filter(|index| *n == crate::number::Number::from(*index))
+            .map(PathSegment::Index),
         _ => None,
     }
 }
@@ -174,8 +223,75 @@ const fn root_name(root: UnknownRoot) -> &'static str {
     }
 }
 
-/// Renders a path as Rego, such as `input["user"]["role"]` or
-/// `input["xs"][0]`.
+/// Reject values whose JSON encoding changes their Rego type.
+fn is_lossless(root: &Value, checkpoint: &mut impl FnMut() -> Result<()>) -> Result<bool> {
+    let mut pending = alloc::vec![root];
+    checkpoint()?;
+    while let Some(node) = pending.pop() {
+        match *node {
+            Value::Undefined | Value::Set(_) | Value::Number(Number::BigInt(_)) => {
+                return Ok(false)
+            }
+            Value::Number(Number::Float(number)) if !number.is_finite() => return Ok(false),
+            Value::Number(_) => {
+                let json = node.json_string_with_checkpoint(false, checkpoint)?;
+                let roundtrip = Value::from_json_str(&json)?;
+                checkpoint()?;
+                if *node != roundtrip {
+                    return Ok(false);
+                }
+            }
+            Value::Array(ref items) => {
+                for child in items.iter() {
+                    checkpoint()?;
+                    pending.push(child);
+                }
+            }
+            Value::Object(ref fields) => {
+                for (key, child) in fields.iter() {
+                    checkpoint()?;
+                    if !matches!(*key, Value::String(_)) {
+                        return Ok(false);
+                    }
+                    pending.push(child);
+                }
+            }
+            _ => {}
+        }
+        checkpoint()?;
+    }
+    Ok(true)
+}
+
+const fn mirror(op: Operator) -> Operator {
+    match op {
+        Operator::Lt => Operator::Gt,
+        Operator::Le => Operator::Ge,
+        Operator::Gt => Operator::Lt,
+        Operator::Ge => Operator::Le,
+        other => other,
+    }
+}
+
+const fn op_text(op: Operator) -> &'static str {
+    match op {
+        Operator::Eq => "==",
+        Operator::Ne => "!=",
+        Operator::Lt => "<",
+        Operator::Le => "<=",
+        Operator::Gt => ">",
+        Operator::Ge => ">=",
+        _ => "in",
+    }
+}
+
+const KEYWORDS: &[&str] = &[
+    "as", "contains", "default", "else", "every", "false", "if", "import", "in", "not", "null",
+    "package", "some", "true", "with",
+];
+
+/// Renders a path as Rego, such as `input.user.role` or `input["a.b"][0]`.
+/// Long identifiers use quoted encoding to keep scans and copies checkpointed.
 fn render_path(
     root: UnknownRoot,
     segments: &[PathSegment],
@@ -186,18 +302,25 @@ fn render_path(
     for segment in segments {
         match *segment {
             PathSegment::Key(ref key) => {
-                let key_value = Value::from(key.as_str());
-                checkpoint()?;
-                #[cfg(all(feature = "allocator-memory-limits", not(miri)))]
-                let quoted = key_value.to_json_str_with_checkpoint(checkpoint)?;
-                #[cfg(any(not(feature = "allocator-memory-limits"), miri))]
-                let quoted = key_value
-                    .to_json_str_compact()
-                    .map_err(super::VmError::from)?;
-                checkpoint()?;
-                drop(key_value);
-                let _ = write!(text, "[{quoted}]");
-                checkpoint()?;
+                let ident = key.len() <= 4096
+                    && key
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !KEYWORDS.contains(&key.as_str());
+                if ident {
+                    text.push('.');
+                    text.push_str(key);
+                } else {
+                    let key_value = Value::from(key.as_str());
+                    checkpoint()?;
+                    let quoted = key_value.json_string_with_checkpoint(false, checkpoint)?;
+                    checkpoint()?;
+                    drop(key_value);
+                    let _ = write!(text, "[{quoted}]");
+                    checkpoint()?;
+                }
             }
             PathSegment::Index(i) => {
                 let _ = write!(text, "[{i}]");
@@ -254,7 +377,7 @@ fn entry_rule_kind(program: &Program, pc: usize) -> Option<RuleKind> {
 }
 
 impl RegoVM {
-    /// Sets the unknown paths for [`partial_eval`](Self::partial_eval).
+    /// Sets the unknown paths and budget for [`partial_eval`](Self::partial_eval).
     pub fn set_partial_eval_settings(&mut self, settings: PartialEvalSettings) {
         self.pe_settings = settings;
     }
@@ -269,6 +392,14 @@ impl RegoVM {
     /// kind of rule whose result the entry point returns can't be told,
     /// which only happens for programs not produced by the built-in
     /// compilers.
+    ///
+    /// Residuals currently cover input-path guards and comparisons against
+    /// JSON-safe known values in one complete-rule body without a default.
+    /// Unknown-dependent helpers, loops, negation, context conditions and
+    /// other rule shapes fail closed as [`ResidualStatus::Unsupported`].
+    /// Conditions are bounded by [`PartialEvalSettings::max_conditions`].
+    /// Residual text is for display, not executable Rego; interpret the
+    /// structured condition fields instead.
     ///
     /// Rule defaults are evaluated at compile time with undefined `input`.
     /// Dependencies read by a default are not recorded, so an input-dependent
@@ -337,6 +468,7 @@ impl RegoVM {
                 _ => None,
             }
         });
+        let rule_info = rule.and_then(|index| program.rule_infos.get(usize::from(index)));
         pe_state.frame_depth = usize::from(rule.is_some());
         self.pe = Some(Box::new(pe_state));
         let run = self.execute_entry_point_by_name(entry);
@@ -373,11 +505,68 @@ impl RegoVM {
         if let Some(pc) = read_pc.checked_sub(1) {
             return Ok(unsupported(warning(&program, None, pc)));
         }
+        let result = run?;
+        let Some((conds, value)) = state.committed.pop() else {
+            return Ok(PartialEvalResult {
+                kind,
+                status: ResidualStatus::Exact,
+                result,
+                residual_queries: Vec::new(),
+                warnings: Vec::new(),
+            });
+        };
+        let anchor = conds.first().map_or(usize::MAX, |c| c.pc);
+        let single = rule_info.is_some_and(|info| {
+            matches!(info.rule_type, RuleType::Complete)
+                && info.function_info.is_none()
+                && info.default_literal_index.is_none()
+                && info.definitions.len() == 1
+                && info.definitions.iter().all(|bodies| bodies.len() == 1)
+                && info.destructuring_blocks.iter().all(Option::is_none)
+        });
+        if !single || !state.committed.is_empty() {
+            return Ok(unsupported(warning(
+                &program,
+                Some(Reason::RuleShape),
+                anchor,
+            )));
+        }
+        if !is_lossless(&value, &mut || self.pe_checkpoint())? {
+            return Ok(unsupported(warning(
+                &program,
+                Some(Reason::NotJson),
+                anchor,
+            )));
+        }
+        let mut conditions = Vec::with_capacity(conds.len());
+        for cond in conds {
+            match condition(
+                &program,
+                rule_info.map(|i| i.name.clone()),
+                cond,
+                &mut || self.pe_checkpoint(),
+            )? {
+                Some(c) => conditions.push(c),
+                None => {
+                    return Ok(unsupported(warning(
+                        &program,
+                        Some(Reason::NotJson),
+                        anchor,
+                    )))
+                }
+            }
+        }
         Ok(PartialEvalResult {
             kind,
             status: ResidualStatus::Exact,
-            result: run?,
-            residual_queries: Vec::new(),
+            result: Value::Undefined,
+            residual_queries: alloc::vec![ResidualQuery {
+                key: None,
+                value,
+                conditions,
+                status: ResidualAlternativeStatus::Exact,
+                unresolved: None,
+            }],
             warnings: Vec::new(),
         })
     }
@@ -432,8 +621,11 @@ impl RegoVM {
             input_has_unknowns: paths.iter().any(|p| p.0 == UnknownRoot::Input),
             context_has_unknowns: paths.iter().any(|p| p.0 == UnknownRoot::Context),
             unknowns: paths,
+            max_conditions: self.pe_settings.max_conditions,
             frame_depth: 0,
             shadow: BTreeMap::new(),
+            attempt: Vec::new(),
+            committed: Vec::new(),
             unsupported: None,
             read_pc: AtomicUsize::new(0),
         })
@@ -441,6 +633,15 @@ impl RegoVM {
 
     const fn pe_depth(&self) -> usize {
         self.register_stack.len()
+    }
+
+    fn pe_checkpoint(&mut self) -> Result<()> {
+        self.execution_timer_tick(1)?;
+        self.check_initial_memory_limit()
+    }
+
+    const fn pe_sites_allowed(&self) -> bool {
+        self.loop_stack.is_empty() && self.comprehension_stack.is_empty()
     }
 
     fn pe_taint(&self, reg: u8) -> Option<&Taint> {
@@ -495,6 +696,7 @@ impl RegoVM {
                     }
                     let taint = match taint {
                         Taint::Unknown { path, .. } => Taint::Unknown { path, used: false },
+                        Taint::Cond { cond, .. } => Taint::Cond { cond, used: false },
                         prefix @ Taint::Prefix(_) => prefix,
                     };
                     let value = self.pe_raw(src)?;
@@ -532,6 +734,28 @@ impl RegoVM {
                 };
                 self.pe_index(program, params.dest, params.root, &params.path_components)
             }
+            Instruction::Eq { dest, left, right } => {
+                self.pe_compare(Some(dest), left, right, Operator::Eq)
+            }
+            Instruction::Ne { dest, left, right } => {
+                self.pe_compare(Some(dest), left, right, Operator::Ne)
+            }
+            Instruction::Lt { dest, left, right } => {
+                self.pe_compare(Some(dest), left, right, Operator::Lt)
+            }
+            Instruction::Le { dest, left, right } => {
+                self.pe_compare(Some(dest), left, right, Operator::Le)
+            }
+            Instruction::Gt { dest, left, right } => {
+                self.pe_compare(Some(dest), left, right, Operator::Gt)
+            }
+            Instruction::Ge { dest, left, right } => {
+                self.pe_compare(Some(dest), left, right, Operator::Ge)
+            }
+            Instruction::AssertEq { left, right } => {
+                self.pe_compare(None, left, right, Operator::Eq)
+            }
+            Instruction::Guard { register, mode } => self.pe_guard(register, mode),
             _ => Ok(None),
         }
     }
@@ -571,7 +795,8 @@ impl RegoVM {
         container: u8,
         keys: &[LiteralOrRegister],
     ) -> Result<Option<InstructionOutcome>> {
-        let Some((mut class, (root, mut segments))) = self.pe_taint(container).map(Taint::path)
+        let Some((mut class, (root, mut segments))) =
+            self.pe_taint(container).and_then(Taint::path)
         else {
             return Ok(None);
         };
@@ -629,6 +854,104 @@ impl RegoVM {
         Ok(Some(InstructionOutcome::Continue))
     }
 
+    /// A comparison (`dest` set) or unification (`AssertEq`) between one
+    /// unknown path and a known value.
+    fn pe_compare(
+        &mut self,
+        dest: Option<u8>,
+        left: u8,
+        right: u8,
+        op: Operator,
+    ) -> Result<Option<InstructionOutcome>> {
+        let left_taint = self.pe_taint(left).map(Taint::path);
+        let right_taint = self.pe_taint(right).map(Taint::path);
+        self.check_initial_memory_limit()?;
+        let (unknown, known, op, path) = match (left_taint, right_taint) {
+            (Some(Some((Class::Unknown, path))), None) => (left, right, op, path),
+            (None, Some(Some((Class::Unknown, path)))) => (right, left, mirror(op), path),
+            _ => return Ok(None),
+        };
+        if !self.pe_sites_allowed() {
+            return Ok(None);
+        }
+        let value = self.pe_raw(known)?;
+        let pc = self.pc;
+        let strict = self.strict_builtin_errors && !matches!(op, Operator::Eq | Operator::Ne);
+        let json =
+            matches!(value, Value::Undefined) || is_lossless(&value, &mut || self.pe_checkpoint())?;
+        if let Some(pe) = self.pe_mut() {
+            pe.mark_used(unknown);
+            if !json {
+                pe.flag(Reason::NotJson, pc);
+            }
+            if strict {
+                pe.flag(Reason::StrictCompare, pc);
+            }
+        }
+        let defined = !matches!(value, Value::Undefined);
+        let cond = Cond {
+            kind: ResidualKind::ConditionHolds,
+            op: Some(op),
+            path,
+            value: Some(value),
+            pc,
+        };
+        match dest {
+            Some(dest) if defined => {
+                let taint = Taint::Cond {
+                    cond: Box::new(cond),
+                    used: false,
+                };
+                self.pe_set(dest, Value::Bool(true), Some(taint))?;
+            }
+            Some(dest) => self.set_register(dest, Value::Undefined)?,
+            None => {
+                if defined {
+                    if let Some(pe) = self.pe_mut() {
+                        pe.record(cond);
+                    }
+                }
+                self.handle_condition(defined)?;
+            }
+        }
+        Ok(Some(InstructionOutcome::Continue))
+    }
+
+    fn pe_guard(&mut self, register: u8, mode: GuardMode) -> Result<Option<InstructionOutcome>> {
+        let pc = self.pc;
+        let kind = match mode {
+            GuardMode::Condition => ResidualKind::Truthy,
+            GuardMode::NotUndefined => ResidualKind::Exists,
+            GuardMode::Not => return Ok(None),
+        };
+        let cond = match self.pe_taint(register) {
+            Some(taint) => match *taint {
+                Taint::Unknown { ref path, .. } => Cond {
+                    kind,
+                    op: None,
+                    path: path.clone(),
+                    value: None,
+                    pc,
+                },
+                Taint::Cond { ref cond, .. } if matches!(kind, ResidualKind::Truthy) => {
+                    (**cond).clone()
+                }
+                _ => return Ok(None),
+            },
+            None => return Ok(None),
+        };
+        self.check_initial_memory_limit()?;
+        if !self.pe_sites_allowed() {
+            return Ok(None);
+        }
+        if let Some(pe) = self.pe_mut() {
+            pe.mark_used(register);
+            pe.record(cond);
+        }
+        self.handle_condition(true)?;
+        Ok(Some(InstructionOutcome::Continue))
+    }
+
     /// Starts a body of the shadowed frame.
     #[cold]
     #[inline(never)]
@@ -636,23 +959,77 @@ impl RegoVM {
         let depth = self.pe_depth();
         if let Some(pe) = self.pe_mut().filter(|pe| pe.in_frame(depth)) {
             pe.shadow.clear();
+            pe.attempt.clear();
         }
     }
 
-    /// A body of the shadowed frame completed: its value and every unknown
-    /// it read must be accounted for.
+    /// Keep a successful body's conditions; a failed body may retain loop output.
     #[cold]
     #[inline(never)]
-    pub(super) fn pe_body_succeeded(&mut self, result_reg: u8) {
+    pub(super) fn pe_body_finished(&mut self, result_reg: u8, succeeded: bool) -> Result<()> {
         let (depth, pc) = (self.pe_depth(), self.pc);
+        let value = self.pe_raw(result_reg)?;
         let Some(pe) = self.pe.as_deref_mut().filter(|pe| pe.in_frame(depth)) else {
-            return;
+            return Ok(());
         };
+        if !succeeded {
+            if !pe.attempt.is_empty() && value != Value::Undefined {
+                pe.flag(Reason::BodyError, pc);
+            }
+            return Ok(());
+        }
         if pe.shadow.remove(&result_reg).is_some() {
             pe.flag(Reason::RuleValue, pc);
         }
         pe.flag_unused(pc);
+        let attempt = core::mem::take(&mut pe.attempt);
+        if !attempt.is_empty() && !matches!(value, Value::Undefined) {
+            pe.committed.push((attempt, value));
+        }
+        Ok(())
     }
+}
+
+fn location(program: &Program, pc: usize) -> Option<SourceLocation> {
+    let span = program.get_instruction_span(pc)?;
+    Some(SourceLocation {
+        file: program.sources.get(span.source_index)?.name.clone(),
+        line: span.line,
+        column: span.column,
+    })
+}
+
+fn condition(
+    program: &Program,
+    rule: Option<String>,
+    cond: Cond,
+    checkpoint: &mut impl FnMut() -> Result<()>,
+) -> core::result::Result<Option<ResidualCondition>, ExplainError> {
+    let path = render_path(cond.path.0, &cond.path.1, checkpoint)?;
+    let text = match (cond.op, cond.value.as_ref()) {
+        (Some(op), Some(value)) => {
+            if !is_lossless(value, checkpoint)? {
+                return Ok(None);
+            }
+            let value = value.json_string_with_checkpoint(false, checkpoint)?;
+            let rendered = format!("{path} {} {}", op_text(op), value);
+            checkpoint()?;
+            rendered
+        }
+        _ => path.clone(),
+    };
+    checkpoint()?;
+    Ok(Some(ResidualCondition {
+        text,
+        kind: cond.kind,
+        operator: cond.op,
+        input_path: Some(path),
+        value: cond.value,
+        negated: Vec::new(),
+        call: None,
+        rule,
+        location: location(program, cond.pc),
+    }))
 }
 
 fn warning(program: &Program, reason: Option<Reason>, pc: usize) -> String {
@@ -672,12 +1049,31 @@ fn warning(program: &Program, reason: Option<Reason>, pc: usize) -> String {
                 .unwrap_or_default();
             format!("`{kind}` reads a value that depends on unknown input")
         }
+        Some(Reason::Budget) => return String::from("residual budget exceeded"),
         Some(Reason::OutsideFrame) => {
             String::from("unknown input is read outside the queried rule's body")
         }
         Some(Reason::Unconstrained) => {
             String::from("a value that depends on unknown input is not checked")
         }
+        Some(Reason::NotJson) => {
+            String::from("a residual value cannot be represented losslessly as JSON")
+        }
+        Some(Reason::StrictCompare) => {
+            String::from("an ordering comparison of unknown input may raise a type error")
+        }
+        Some(Reason::BodyError) => {
+            String::from("a failed rule body retains output that depends on unknown input")
+        }
+        Some(Reason::ContextResidual) => {
+            String::from("conditions on the `context` root can't be reported yet")
+        }
+        Some(Reason::NotRuleQuery) => {
+            String::from("conditions are reported only for a query that names one rule")
+        }
+        Some(Reason::RuleShape) => String::from(
+            "conditions are reported only for a complete rule with one body and no default",
+        ),
         Some(Reason::RuleValue) => String::from("the rule value depends on unknown input"),
     };
     let mut text = format!("partial evaluation unsupported: {text}");
