@@ -229,7 +229,9 @@ fn is_lossless(root: &Value, checkpoint: &mut impl FnMut() -> Result<()>) -> Res
     checkpoint()?;
     while let Some(node) = pending.pop() {
         match *node {
-            Value::Undefined | Value::Set(_) | Value::Number(Number::BigInt(_)) => return Ok(false),
+            Value::Undefined | Value::Set(_) | Value::Number(Number::BigInt(_)) => {
+                return Ok(false)
+            }
             Value::Number(Number::Float(number)) if !number.is_finite() => return Ok(false),
             Value::Number(_) => {
                 let json = node.json_string_with_checkpoint(false, checkpoint)?;

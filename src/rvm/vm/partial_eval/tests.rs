@@ -559,10 +559,7 @@ fn nonfinite_native_residuals_fail_closed() -> anyhow::Result<()> {
                     );
                 }
                 let mut machine = vm(&policy)?;
-                machine.set_input(Value::from(BTreeMap::from([(
-                    Value::from("known"),
-                    known,
-                )])));
+                machine.set_input(Value::from(BTreeMap::from([(Value::from("known"), known)])));
                 let mut settings = PartialEvalSettings::default();
                 settings.unknowns = keys(&["u"]);
                 machine.set_partial_eval_settings(settings);
