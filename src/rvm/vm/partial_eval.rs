@@ -32,6 +32,7 @@ use crate::explain::{
     ResidualAlternativeStatus, ResidualCondition, ResidualKind, ResidualQuery, ResidualStatus,
     RuleKind, SourceLocation, UnknownRoot,
 };
+use crate::number::Number;
 use crate::rvm::instructions::{GuardMode, Instruction, LiteralOrRegister};
 use crate::rvm::program::{Program, RuleType};
 use crate::value::Value;
@@ -228,9 +229,8 @@ fn is_lossless(root: &Value, checkpoint: &mut impl FnMut() -> Result<()>) -> Res
     checkpoint()?;
     while let Some(node) = pending.pop() {
         match *node {
-            Value::Undefined | Value::Set(_) | Value::Number(crate::number::Number::BigInt(_)) => {
-                return Ok(false);
-            }
+            Value::Undefined | Value::Set(_) | Value::Number(Number::BigInt(_)) => return Ok(false),
+            Value::Number(Number::Float(number)) if !number.is_finite() => return Ok(false),
             Value::Number(_) => {
                 let json = node.json_string_with_checkpoint(false, checkpoint)?;
                 let roundtrip = Value::from_json_str(&json)?;
@@ -239,9 +239,15 @@ fn is_lossless(root: &Value, checkpoint: &mut impl FnMut() -> Result<()>) -> Res
                     return Ok(false);
                 }
             }
-            Value::Array(ref items) => pending.extend(items.iter()),
+            Value::Array(ref items) => {
+                for child in items.iter() {
+                    checkpoint()?;
+                    pending.push(child);
+                }
+            }
             Value::Object(ref fields) => {
                 for (key, child) in fields.iter() {
+                    checkpoint()?;
                     if !matches!(*key, Value::String(_)) {
                         checkpoint()?;
                         return Ok(false);
