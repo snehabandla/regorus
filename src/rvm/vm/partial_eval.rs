@@ -251,7 +251,6 @@ fn is_lossless(root: &Value, checkpoint: &mut impl FnMut() -> Result<()>) -> Res
                 for (key, child) in fields.iter() {
                     checkpoint()?;
                     if !matches!(*key, Value::String(_)) {
-                        checkpoint()?;
                         return Ok(false);
                     }
                     pending.push(child);
