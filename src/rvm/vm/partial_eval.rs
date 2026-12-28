@@ -120,7 +120,6 @@ impl PeState {
     }
 
     fn classify(
-        &self,
         root: UnknownRoot,
         segments: &[PathSegment],
         unknowns: &[crate::explain::UnknownPath],
@@ -573,7 +572,7 @@ impl RegoVM {
         if !pe.has_unknowns(root) {
             return Ok(None);
         }
-        let taint = match pe.classify(root, &[], &self.pe_settings.unknowns) {
+        let taint = match PeState::classify(root, &[], &self.pe_settings.unknowns) {
             Class::Clean => return Ok(None),
             Class::Prefix => Taint::Prefix((root, Vec::new())),
             Class::Unknown => Taint::Unknown {
@@ -629,8 +628,8 @@ impl RegoVM {
                     Some(seg) => {
                         segments.push(seg);
                         self.check_initial_memory_limit()?;
-                        class = self.pe.as_deref().map_or(Class::Unknown, |pe| {
-                            pe.classify(root, &segments, &self.pe_settings.unknowns)
+                        class = self.pe.as_deref().map_or(Class::Unknown, |_| {
+                            PeState::classify(root, &segments, &self.pe_settings.unknowns)
                         });
                     }
                     None if class == Class::Prefix => class = Class::Clean,
