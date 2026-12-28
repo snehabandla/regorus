@@ -44,6 +44,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 mod unknown_index;
 use unknown_index::UnknownIndex;
 
+type Path = (UnknownRoot, Vec<PathSegment>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     Clean,
