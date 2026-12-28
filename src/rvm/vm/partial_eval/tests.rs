@@ -41,6 +41,14 @@ fn pe(rego: &str, input: &str, unknowns: &[&str]) -> anyhow::Result<PartialEvalR
     Ok(vm.partial_eval("data.test.allow")?)
 }
 
+fn texts(result: &PartialEvalResult) -> Vec<Vec<&str>> {
+    result
+        .residual_queries
+        .iter()
+        .map(|q| q.conditions.iter().map(|c| c.text.as_str()).collect())
+        .collect()
+}
+
 const TWO_CONDITIONS: &str = r#"package test
 allow if {
   input.user.role == "admin"
@@ -48,155 +56,138 @@ allow if {
 }"#;
 
 #[test]
-fn reading_an_unknown_is_unsupported() -> anyhow::Result<()> {
-    let result = pe("package test\nallow if input.u + 1 > 2", "{}", &["u"])?;
+fn two_conditions_residual() -> anyhow::Result<()> {
+    let result = pe(TWO_CONDITIONS, "{}", &["user", "action"])?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::Undefined);
+    assert_eq!(
+        texts(&result),
+        vec![vec![
+            r#"input.user.role == "admin""#,
+            r#"input.action == "delete""#
+        ]]
+    );
+    let query = &result.residual_queries[0];
+    assert_eq!(query.value, Value::from(true));
+    let role = &query.conditions[0];
+    assert_eq!(role.kind, ResidualKind::ConditionHolds);
+    assert_eq!(role.operator, Some(Operator::Eq));
+    assert_eq!(role.input_path.as_deref(), Some("input.user.role"));
+    assert_eq!(role.value, Some(Value::from("admin")));
+    assert_eq!(role.rule.as_deref(), Some("data.test.allow"));
+    let location = role.location.as_ref().map(|l| (l.file.as_str(), l.line));
+    assert_eq!(location, Some(("p.rego", 3)));
+    Ok(())
+}
+
+#[test]
+fn known_checks_eliminate_or_drop_out() -> anyhow::Result<()> {
+    let result = pe(TWO_CONDITIONS, r#"{"action": "read"}"#, &["user"])?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::Undefined);
+    assert!(result.residual_queries.is_empty());
+    let result = pe(TWO_CONDITIONS, r#"{"action": "delete"}"#, &["user"])?;
+    assert_eq!(texts(&result), vec![vec![r#"input.user.role == "admin""#]]);
+    let input = r#"{"user": {"role": "admin"}, "action": "delete"}"#;
+    let result = pe(TWO_CONDITIONS, input, &[])?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::from(true));
+    assert!(result.residual_queries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn provisional_conditions_survive_body_error_accounting() -> anyhow::Result<()> {
+    let policy = r#"package test
+allow if {
+  input.u == 1
+  some x in [1, "bad"]
+  1 / x > 0
+}"#;
+    let result = pe(policy, "{}", &["u"])?;
     assert_eq!(result.status, ResidualStatus::Unsupported);
     assert_eq!(result.result, Value::Undefined);
     assert!(result.residual_queries.is_empty());
-    assert_eq!(
-        result.warnings,
-        vec![String::from(
-            "partial evaluation unsupported: `Add` reads a value that depends on unknown input at p.rego:2:18"
-        )]
-    );
-    // Without a read of the unknown path the concrete result is exact.
-    let rego = "package test\nallow if input.k + 1 > 1";
-    for (input, want) in [
-        (r#"{"k": 1}"#, Value::from(true)),
-        (r#"{"k": -1}"#, Value::Undefined),
-    ] {
-        let result = pe(rego, input, &["u"])?;
-        assert_eq!(result.status, ResidualStatus::Exact, "{input}");
-        assert_eq!(result.kind, RuleKind::Complete);
-        assert_eq!(result.result, want, "{input}");
-        assert!(result.residual_queries.is_empty());
-        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
-    }
+    assert_eq!(pe(policy, r#"{"u": 1}"#, &[])?.result, Value::Bool(true));
+    assert_eq!(pe(policy, r#"{"u": 2}"#, &[])?.result, Value::Undefined);
     Ok(())
 }
 
 #[test]
-fn checks_on_unknowns_are_unsupported() -> anyhow::Result<()> {
-    for (body, instruction) in [
-        ("input.u", "Guard"),
-        ("input.u == 1", "Eq"),
-        ("1 < input.u", "Lt"),
-    ] {
-        let rego = format!("package test\nallow if {body}");
-        let result = pe(&rego, "{}", &["u"])?;
-        assert_eq!(result.status, ResidualStatus::Unsupported, "{body}");
-        let want = format!("`{instruction}` reads a value that depends on unknown input");
-        assert!(
-            result.warnings.len() == 1 && result.warnings[0].contains(&want),
-            "{body}: {:?}",
-            result.warnings
-        );
-        // The same check on known input is exact.
-        let rego = rego.replace("input.u", "input.k");
-        let result = pe(&rego, r#"{"k": 2}"#, &["u"])?;
-        assert_eq!(result.status, ResidualStatus::Exact, "{body}");
-        assert!(result.warnings.is_empty(), "{body}");
-    }
-    Ok(())
-}
-
-#[test]
-fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
-    let input = r#"{"k": 1, "user": {"name": "a"}}"#;
-    let unknowns = &["u", "user.role"];
+fn operators_are_mirrored_onto_the_input_path() -> anyhow::Result<()> {
     let cases = [
-        (
-            "allow if { _v := input.u }",
-            "a value that depends on unknown input is not checked",
-        ),
-        // The supplied part of `input.user` is incomplete.
-        (
-            "allow := input.user",
-            "the rule value depends on unknown input",
-        ),
+        ("18 < input.age", "input.age > 18"),
+        ("18 <= input.age", "input.age >= 18"),
+        ("18 > input.age", "input.age < 18"),
+        ("18 >= input.age", "input.age <= 18"),
+        ("18 == input.age", "input.age == 18"),
+        ("18 != input.age", "input.age != 18"),
+        ("input.age < 18", "input.age < 18"),
+        ("input.age >= 18", "input.age >= 18"),
     ];
-    for (rules, want) in cases {
-        let result = pe(&format!("package test\n{rules}"), input, unknowns)?;
-        assert_eq!(result.status, ResidualStatus::Unsupported, "{rules}");
-        let want = format!("partial evaluation unsupported: {want} at p.rego:2:");
-        assert!(
-            result.warnings.len() == 1 && result.warnings[0].starts_with(&want),
-            "{rules}: {:?}",
-            result.warnings
-        );
+    for (body, want) in cases {
+        let result = pe(&format!("package test\nallow if {body}"), "{}", &["age"])?;
+        assert_eq!(texts(&result), vec![vec![want]], "{body}");
     }
-    let twins = [
-        ("allow if { _v := input.k }", Value::from(true)),
-        ("allow := input.user.name", Value::from("a")),
-    ];
-    for (rules, want) in twins {
-        let result = pe(&format!("package test\n{rules}"), input, unknowns)?;
-        assert_eq!(result.status, ResidualStatus::Exact, "{rules}");
-        assert_eq!(result.result, want, "{rules}");
-    }
+    let result = pe("package test\nallow if 18 < input.age", "{}", &["age"])?;
+    let condition = &result.residual_queries[0].conditions[0];
+    assert_eq!(condition.operator, Some(Operator::Gt));
+    assert_eq!(condition.value, Some(Value::from(18_u64)));
     Ok(())
 }
 
 #[test]
-fn repeated_evaluations_are_isolated() -> anyhow::Result<()> {
-    let mut vm = vm(TWO_CONDITIONS)?;
+fn keys_are_segments_not_dotted_text() -> anyhow::Result<()> {
+    let rego = "package test\nallow if input[\"a.b\"] == 1";
     let mut settings = PartialEvalSettings::default();
-    settings.unknowns = keys(&["user", "action"]);
-    vm.set_partial_eval_settings(settings.clone());
-    let first = vm.partial_eval("data.test.allow")?;
-    assert_eq!(first.status, ResidualStatus::Unsupported);
-    // An unsupported evaluation leaves nothing behind.
-    vm.set_input(Value::from_json_str(
-        r#"{"user": {"role": "admin"}, "action": "delete"}"#,
-    )?);
-    vm.set_partial_eval_settings(PartialEvalSettings::default());
-    let concrete = vm.partial_eval("data.test.allow")?;
-    assert_eq!(concrete.status, ResidualStatus::Exact);
-    assert_eq!(concrete.result, Value::from(true));
-    assert!(concrete.warnings.is_empty());
-    assert_eq!(
-        vm.execute_entry_point_by_name("data.test.allow")?,
-        Value::from(true)
-    );
-    vm.set_input(Value::new_object());
+    settings.unknowns = vec![UnknownPath::input_keys(["a.b"])];
+    let mut vm = vm(rego)?;
     vm.set_partial_eval_settings(settings);
-    assert_eq!(vm.partial_eval("data.test.allow")?, first);
-    Ok(())
-}
-
-#[test]
-fn whole_input_unknown() -> anyhow::Result<()> {
-    let mut vm = vm("package test\nallow if input.role == \"admin\"")?;
-    let mut settings = PartialEvalSettings::default();
-    settings.unknowns = vec![UnknownPath::new(UnknownRoot::Input, [])];
-    vm.set_partial_eval_settings(settings);
-    // Comparisons with unknown input are not supported yet.
     let result = vm.partial_eval("data.test.allow")?;
-    assert_eq!(result.status, ResidualStatus::Unsupported);
-    vm.set_input(Value::new_object());
-    assert!(matches!(
-        vm.partial_eval("data.test.allow"),
-        Err(ExplainError::UnknownValueSupplied { .. })
-    ));
+    assert_eq!(texts(&result), vec![vec![r#"input["a.b"] == 1"#]]);
+    let condition = &result.residual_queries[0].conditions[0];
+    assert_eq!(condition.input_path.as_deref(), Some(r#"input["a.b"]"#));
+    // `input.a.b` is a different path.
+    let result = pe(rego, r#"{"a.b": 1}"#, &["a.b"])?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::from(true));
     Ok(())
 }
 
 #[test]
-fn invalid_unknown_messages_render_paths() {
-    let message = |unknowns: &[&str], input: &str| {
-        pe(TWO_CONDITIONS, input, unknowns)
-            .err()
-            .map(|e| e.to_string())
-    };
-    assert_eq!(
-        message(&["user", "user.role"], "{}").as_deref(),
-        Some(r#"invalid unknown path `input["user"]["role"]`: overlaps `input["user"]`"#)
-    );
-    assert_eq!(
-        message(&["a.b"], r#"{"a": {"b": 1}}"#).as_deref(),
-        Some(r#"a value is supplied for unknown path `input["a"]["b"]`"#)
-    );
-    assert_eq!(message(&["a.b"], r#"{"a.b": 1}"#), None);
+fn array_indices_and_keywords_render_as_rego() -> anyhow::Result<()> {
+    let mut settings = PartialEvalSettings::default();
+    settings.unknowns = vec![UnknownPath::new(
+        UnknownRoot::Input,
+        [
+            PathSegment::Key("xs".into()),
+            PathSegment::Index(1),
+            PathSegment::Key("not".into()),
+        ],
+    )];
+    let mut vm = vm("package test\nallow if input.xs[1][\"not\"] == true")?;
+    vm.set_input(Value::from_json_str(r#"{"xs": [{}, {}]}"#)?);
+    vm.set_partial_eval_settings(settings);
+    let result = vm.partial_eval("data.test.allow")?;
+    assert_eq!(texts(&result), vec![vec![r#"input.xs[1]["not"] == true"#]]);
+    Ok(())
+}
+
+#[test]
+fn truthiness_guard() -> anyhow::Result<()> {
+    let result = pe("package test\nallow if input.enabled", "{}", &["enabled"])?;
+    assert_eq!(texts(&result), vec![vec!["input.enabled"]]);
+    let condition = &result.residual_queries[0].conditions[0];
+    assert_eq!(condition.kind, ResidualKind::Truthy);
+    assert_eq!(condition.operator, None);
+    let result = pe(
+        "package test\nallow if input.enabled",
+        r#"{"enabled": false}"#,
+        &[],
+    )?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(result.result, Value::Undefined);
+    Ok(())
 }
 
 #[test]
@@ -213,6 +204,63 @@ fn parent_of_unknown_is_unsupported() -> anyhow::Result<()> {
     let result = pe(rego, r#"{"user": {"name": "a"}}"#, unknowns)?;
     assert_eq!(result.status, ResidualStatus::Exact);
     assert_eq!(result.result, Value::from(true));
+    Ok(())
+}
+
+#[test]
+fn budget_overflow_is_unsupported() -> anyhow::Result<()> {
+    for (max, want) in [
+        (3, ResidualStatus::Exact),
+        (2, ResidualStatus::Exact),
+        (1, ResidualStatus::Unsupported),
+    ] {
+        let mut vm = vm(TWO_CONDITIONS)?;
+        let mut settings = PartialEvalSettings::default();
+        settings.unknowns = keys(&["user", "action"]);
+        settings.max_conditions = max;
+        vm.set_partial_eval_settings(settings);
+        let result = vm.partial_eval("data.test.allow")?;
+        assert_eq!(result.status, want, "{max}");
+        if want == ResidualStatus::Unsupported {
+            assert_eq!(
+                result.warnings,
+                vec![String::from("residual budget exceeded")]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_evaluations_are_isolated() -> anyhow::Result<()> {
+    let mut vm = vm(TWO_CONDITIONS)?;
+    let mut settings = PartialEvalSettings::default();
+    settings.unknowns = keys(&["user", "action"]);
+    vm.set_partial_eval_settings(settings.clone());
+    let first = vm.partial_eval("data.test.allow")?;
+    assert_eq!(texts(&first).len(), 1);
+    // An unsupported evaluation leaves nothing behind.
+    let mut over_budget = settings.clone();
+    over_budget.max_conditions = 0;
+    vm.set_partial_eval_settings(over_budget);
+    assert_eq!(
+        vm.partial_eval("data.test.allow")?.status,
+        ResidualStatus::Unsupported
+    );
+    vm.set_input(Value::from_json_str(
+        r#"{"user": {"role": "admin"}, "action": "delete"}"#,
+    )?);
+    vm.set_partial_eval_settings(PartialEvalSettings::default());
+    let concrete = vm.partial_eval("data.test.allow")?;
+    assert_eq!(concrete.result, Value::from(true));
+    assert!(concrete.residual_queries.is_empty());
+    assert_eq!(
+        vm.execute_entry_point_by_name("data.test.allow")?,
+        Value::from(true)
+    );
+    vm.set_input(Value::new_object());
+    vm.set_partial_eval_settings(settings);
+    assert_eq!(vm.partial_eval("data.test.allow")?, first);
     Ok(())
 }
 
@@ -276,14 +324,13 @@ fn unchecked_reads_fail_closed() -> anyhow::Result<()> {
             "{body}"
         );
     }
-    // A checked assignment reads the unknown in a comparison, which is not
-    // supported yet.
+    // A checked assignment is a residual on the input path.
     let result = pe(
         "package test\nallow if { _v := input.u; _v == 1 }",
         "{}",
         &["u"],
     )?;
-    assert_eq!(result.status, ResidualStatus::Unsupported);
+    assert_eq!(texts(&result), vec![vec!["input.u == 1"]]);
     Ok(())
 }
 
@@ -327,6 +374,487 @@ fn with_is_rejected_by_the_compiler() {
     let rego = "package test\nallow if { input.u == 1 with input as {} }";
     let err = vm(rego).err().map(|e| format!("{e:?}").to_lowercase());
     assert!(err.as_ref().is_some_and(|e| e.contains("with")), "{err:?}");
+}
+
+#[test]
+fn only_a_single_complete_body_gets_conditions() -> anyhow::Result<()> {
+    let cases = [
+        (
+            "allow if input.u == 1\nallow if input.k == 1",
+            ResidualStatus::Unsupported,
+        ),
+        (
+            "allow if input.u == 1 else := false",
+            ResidualStatus::Unsupported,
+        ),
+        (
+            "default allow := false\nallow if input.u == 1",
+            ResidualStatus::Unsupported,
+        ),
+        (
+            "allow := input.u if input.k == 1",
+            ResidualStatus::Unsupported,
+        ),
+        ("allow := {1} if input.u == 1", ResidualStatus::Unsupported),
+        ("allow if input.u == {1}", ResidualStatus::Unsupported),
+        ("allow := [1] if input.u == [1]", ResidualStatus::Exact),
+        // No dependency on unknown input: the concrete result is exact.
+        (
+            "allow if input.k == 1\nallow if input.k == 1",
+            ResidualStatus::Exact,
+        ),
+        (
+            "default allow := false\nallow if input.k == 2",
+            ResidualStatus::Exact,
+        ),
+        ("allow := {1} if input.k == 1", ResidualStatus::Exact),
+    ];
+    for (rules, want) in cases {
+        let rego = format!("package test\n{rules}");
+        let r = pe(&rego, r#"{"k": 1}"#, &["u"])?;
+        assert_eq!(r.status, want, "{rules}");
+        // Warnings point at the policy, not at the entry stub.
+        assert!(
+            r.warnings
+                .iter()
+                .all(|w| w.contains(" at p.rego:") && !w.ends_with(":0:0")),
+            "{rules}: {:?}",
+            r.warnings
+        );
+    }
+    let result = pe("package test\nallow := [1] if input.u == [1]", "{}", &["u"])?;
+    assert_eq!(
+        result.residual_queries[0].value,
+        Value::from_json_str("[1]")?
+    );
+    assert_eq!(texts(&result), vec![vec!["input.u == [1]"]]);
+    Ok(())
+}
+
+#[test]
+fn strict_ordering_may_raise_so_is_unsupported() -> anyhow::Result<()> {
+    for (body, want) in [
+        ("input.u < 1", ResidualStatus::Unsupported),
+        ("input.u == 1", ResidualStatus::Exact),
+    ] {
+        let mut vm = vm(&format!("package test\nallow if {body}"))?;
+        vm.set_strict_builtin_errors(true);
+        let mut settings = PartialEvalSettings::default();
+        settings.unknowns = keys(&["u"]);
+        vm.set_partial_eval_settings(settings);
+        assert_eq!(vm.partial_eval("data.test.allow")?.status, want, "{body}");
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_undefined_residual_values_fail_closed() -> anyhow::Result<()> {
+    use alloc::collections::BTreeMap;
+    for known in [
+        Value::from(vec![Value::Undefined]),
+        Value::from(BTreeMap::from([(Value::from("x"), Value::Undefined)])),
+    ] {
+        for rule in [
+            "allow if input.u == input.known",
+            "allow := input.known if input.u == 1",
+        ] {
+            let mut machine = vm(&format!("package test\n{rule}"))?;
+            machine.set_input(Value::from(BTreeMap::from([(
+                Value::from("known"),
+                known.clone(),
+            )])));
+            let mut settings = PartialEvalSettings::default();
+            settings.unknowns = keys(&["u"]);
+            machine.set_partial_eval_settings(settings);
+            let result = machine.partial_eval("data.test.allow")?;
+            assert_eq!(result.status, ResidualStatus::Unsupported, "{rule}");
+            assert!(result.residual_queries.is_empty());
+        }
+    }
+    // Neither null nor the literal string "<undefined>" is an undefined value.
+    let result = pe(
+        "package test\nallow if input.u == input.known",
+        r#"{"known": [null, "<undefined>"]}"#,
+        &["u"],
+    )?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(
+        texts(&result),
+        vec![vec![r#"input.u == [null,"<undefined>"]"#]]
+    );
+    Ok(())
+}
+
+#[test]
+fn lossy_numeric_residuals_fail_closed() -> anyhow::Result<()> {
+    for rule in [
+        "allow if input.u == 18446744073709551617",
+        "allow := 18446744073709551617 if input.u == 1",
+        "allow if input.u == [18446744073709551617]",
+        "allow if input.u == 1000000000000000128.0",
+    ] {
+        let result = pe(&format!("package test\n{rule}"), "{}", &["u"])?;
+        assert_eq!(
+            result.status,
+            ResidualStatus::Unsupported,
+            "{rule}: {:?}",
+            texts(&result)
+        );
+        assert!(result.residual_queries.is_empty());
+    }
+    for number in [
+        "18446744073709551615",
+        "-9223372036854775808",
+        "0.1",
+        "9007199254740994.0",
+        "100000000000000000000000.0",
+    ] {
+        let result = pe(
+            &format!("package test\nallow if input.u == {number}"),
+            "{}",
+            &["u"],
+        )?;
+        assert_eq!(result.status, ResidualStatus::Exact, "{number}");
+        assert_eq!(
+            result.residual_queries[0].conditions[0].value,
+            Some(Value::from_json_str(number)?)
+        );
+        let value = result.residual_queries[0].conditions[0]
+            .value
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("numeric condition has no value"))?;
+        assert_eq!(Value::from_json_str(&value.to_json_str_compact()?)?, *value);
+    }
+    let policy = "package test\nallow if input.u == 100000000000000000000000.0";
+    assert_eq!(pe(policy, r#"{"u":1e23}"#, &[])?.result, Value::Bool(true));
+    Ok(())
+}
+
+#[test]
+fn nonfinite_native_residuals_fail_closed() -> anyhow::Result<()> {
+    use alloc::collections::BTreeMap;
+
+    for (rule, concrete_result) in [
+        ("allow if input.u == input.known", Value::Bool(true)),
+        (
+            "allow := false if input.u == input.known else := true",
+            Value::Bool(false),
+        ),
+    ] {
+        let policy = format!("package test\n{rule}");
+        for number in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            for known in [
+                Value::Number(number.into()),
+                Value::from(vec![Value::Number(number.into())]),
+            ] {
+                if !number.is_nan() {
+                    let mut ordinary = vm(&policy)?;
+                    ordinary.set_input(Value::from(BTreeMap::from([
+                        (Value::from("known"), known.clone()),
+                        (Value::from("u"), known.clone()),
+                    ])));
+                    assert_eq!(
+                        ordinary.execute_entry_point_by_name("data.test.allow")?,
+                        concrete_result
+                    );
+                }
+                let mut machine = vm(&policy)?;
+                machine.set_input(Value::from(BTreeMap::from([(Value::from("known"), known)])));
+                let mut settings = PartialEvalSettings::default();
+                settings.unknowns = keys(&["u"]);
+                machine.set_partial_eval_settings(settings);
+                let result = machine.partial_eval("data.test.allow")?;
+                assert_eq!(
+                    result.status,
+                    ResidualStatus::Unsupported,
+                    "{rule}, {number}"
+                );
+                assert!(result.residual_queries.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "allocator-memory-limits", not(miri)))]
+fn lossless_wide_scheduling_stops_before_materializing_children() {
+    use alloc::collections::BTreeMap;
+
+    let array = Value::from(vec![Value::Null; 32_768]);
+    let object = Value::from(
+        (0..32_768)
+            .map(|index| (Value::from(index.to_string()), Value::Null))
+            .collect::<BTreeMap<_, _>>(),
+    );
+    for root in [&array, &object] {
+        let before = mimalloc::current_thread_allocation_stats().allocated;
+        let mut checkpoints = 0;
+        let mut scratch_bytes = 0;
+        let result = is_lossless(root, &mut || {
+            checkpoints += 1;
+            if checkpoints == 2 {
+                scratch_bytes = mimalloc::current_thread_allocation_stats().allocated - before;
+                return Err(VmError::CallRuleStackUnderflow { pc: 0 });
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(VmError::CallRuleStackUnderflow { pc: 0 })
+        ));
+        assert_eq!(checkpoints, 2);
+        assert!(
+            scratch_bytes < 4096,
+            "scheduled too many children before checking: {scratch_bytes} bytes"
+        );
+    }
+}
+
+#[test]
+fn numeric_residual_paths_preserve_object_key_identity() -> anyhow::Result<()> {
+    use alloc::collections::BTreeMap;
+
+    for (literal, index) in [
+        ("18446744073709551615", Some(u64::MAX)),
+        ("1.0", Some(1)),
+        ("18446744073709549568.0", Some(18_446_744_073_709_549_568)),
+        ("18446744073709551616.0", None),
+    ] {
+        let key =
+            Value::from(literal.parse::<crate::number::Number>().map_err(|error| {
+                anyhow::anyhow!("invalid numeric literal {literal}: {error:?}")
+            })?);
+        let projected_key = Value::from(index.unwrap_or(u64::MAX));
+        let object = Value::from(BTreeMap::from([(projected_key.clone(), Value::from(1))]));
+        assert_eq!(object[&projected_key], Value::from(1));
+        let expected = if index.is_some() {
+            assert_eq!(key, projected_key, "{literal}");
+            Value::Bool(true)
+        } else {
+            assert_ne!(key, projected_key, "{literal}");
+            assert_eq!(object[&key], Value::Undefined);
+            Value::Undefined
+        };
+        let mut machine = vm(&format!("package test\nallow if input.xs[{literal}] == 1"))?;
+        machine.set_input(Value::from(BTreeMap::from([(Value::from("xs"), object)])));
+        let concrete = machine.partial_eval("data.test.allow")?;
+        assert_eq!(concrete.status, ResidualStatus::Exact, "{literal}");
+        assert_eq!(concrete.result, expected, "{literal}");
+        assert!(concrete.residual_queries.is_empty());
+
+        machine.set_input(Value::new_object());
+        let mut settings = PartialEvalSettings::default();
+        settings.unknowns = keys(&["xs"]);
+        machine.set_partial_eval_settings(settings);
+        let residual = machine.partial_eval("data.test.allow")?;
+        match index {
+            Some(index) => {
+                assert_eq!(segment(&key), Some(PathSegment::Index(index)));
+                assert_eq!(residual.status, ResidualStatus::Exact, "{literal}");
+                assert_eq!(residual.result, Value::Undefined);
+                assert_eq!(residual.residual_queries.len(), 1);
+                let query = &residual.residual_queries[0];
+                assert_eq!(query.status, ResidualAlternativeStatus::Exact);
+                assert_eq!(query.value, Value::Bool(true));
+                assert_eq!(query.conditions.len(), 1);
+                let condition = &query.conditions[0];
+                assert_eq!(condition.kind, ResidualKind::ConditionHolds);
+                assert_eq!(condition.operator, Some(Operator::Eq));
+                assert_eq!(condition.value, Some(Value::from(1)));
+                assert_eq!(condition.input_path, Some(format!("input.xs[{index}]")));
+            }
+            None => {
+                assert_eq!(
+                    residual.status,
+                    ResidualStatus::Unsupported,
+                    "{literal}: projected={:?}, report={residual:?}",
+                    segment(&key)
+                );
+                assert_eq!(segment(&key), None);
+                assert!(residual.residual_queries.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn defined_false_results_are_not_undefined() -> anyhow::Result<()> {
+    let concrete = pe("package test\nallow := false", "{}", &[])?;
+    assert_eq!(concrete.status, ResidualStatus::Exact);
+    assert_eq!(concrete.result, Value::Bool(false));
+    assert!(concrete.residual_queries.is_empty());
+    let policy = "package test\nallow := false if input.u == 1";
+    let residual = pe(policy, "{}", &["u"])?;
+    assert_eq!(residual.status, ResidualStatus::Exact);
+    assert_eq!(residual.result, Value::Undefined);
+    assert_eq!(texts(&residual), vec![vec!["input.u == 1"]]);
+    assert_eq!(residual.residual_queries[0].value, Value::Bool(false));
+    assert_eq!(pe(policy, r#"{"u":1}"#, &[])?.result, Value::Bool(false));
+    assert_eq!(pe(policy, r#"{"u":2}"#, &[])?.result, Value::Undefined);
+    Ok(())
+}
+
+#[test]
+fn deeply_nested_known_values_remain_exact() -> anyhow::Result<()> {
+    use alloc::collections::BTreeMap;
+    let mut known = Value::Null;
+    for _ in 0..16_384 {
+        known = Value::from(vec![known]);
+    }
+    let mut machine = vm("package test\nallow if input.u == input.known")?;
+    machine.set_input(Value::from(BTreeMap::from([(
+        Value::from("known"),
+        known.clone(),
+    )])));
+    let mut settings = PartialEvalSettings::default();
+    settings.unknowns = keys(&["u"]);
+    machine.set_partial_eval_settings(settings);
+    let result = machine.partial_eval("data.test.allow")?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert_eq!(
+        result.residual_queries[0].conditions[0].value.as_ref(),
+        Some(&known)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn residual_value_scan_checks_the_execution_timer() -> anyhow::Result<()> {
+    use crate::utils::limits::{acquire_limits_test_lock, ExecutionTimerConfig};
+    use core::{num::NonZeroU32, time::Duration};
+
+    let _guard = acquire_limits_test_lock();
+    let mut machine = vm(TWO_CONDITIONS)?;
+    let mut known = Value::Null;
+    for _ in 0..20 {
+        known = Value::from(vec![known.clone(), known]);
+    }
+    let mut state = machine.validate_unknowns()?;
+    state.shadow.insert(
+        0,
+        Taint::Unknown {
+            path: (UnknownRoot::Input, vec![PathSegment::Key("u".into())]),
+            used: false,
+        },
+    );
+    machine.pe = Some(Box::new(state));
+    machine.registers = vec![Value::Undefined, known, Value::Undefined];
+    machine.set_execution_timer_config(Some(ExecutionTimerConfig {
+        limit: Duration::ZERO,
+        check_interval: NonZeroU32::MIN,
+    }));
+    assert!(matches!(
+        machine.pe_compare(Some(2), 0, 1, Operator::Eq),
+        Err(VmError::TimeLimitExceeded { .. })
+    ));
+    Ok(())
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn residual_path_serialization_checks_the_execution_timer() -> anyhow::Result<()> {
+    use crate::utils::limits::{acquire_limits_test_lock, ExecutionTimerConfig};
+    use core::{num::NonZeroU32, time::Duration};
+
+    let _guard = acquire_limits_test_lock();
+    let mut most_short_checkpoints = 0;
+    for key in ["a.b", "x"] {
+        let short = PathSegment::Key(key.into());
+        let mut count = 0;
+        render_path(
+            UnknownRoot::Input,
+            core::slice::from_ref(&short),
+            &mut || {
+                count += 1;
+                Ok(())
+            },
+        )?;
+        most_short_checkpoints = most_short_checkpoints.max(count);
+    }
+    let check_interval = NonZeroU32::new(most_short_checkpoints + 1)
+        .ok_or_else(|| anyhow::anyhow!("path checkpoint interval overflow"))?;
+    for (short_key, long_key, expected) in [
+        ("a.b", "a.b".repeat(32 * 1024), "input[\"a.b\"]"),
+        ("x", "x".repeat(96 * 1024), "input.x"),
+    ] {
+        let short = PathSegment::Key(short_key.into());
+        let expected_long = format!("input[\"{long_key}\"]");
+        let long = PathSegment::Key(long_key);
+        assert_eq!(
+            render_path(
+                UnknownRoot::Input,
+                core::slice::from_ref(&long),
+                &mut || Ok(())
+            )?,
+            expected_long
+        );
+        let mut machine = vm(TWO_CONDITIONS)?;
+        for (key, should_expire) in [(short, false), (long, true)] {
+            // Only extra work for the long key may reach the expired deadline.
+            machine.set_execution_timer_config(Some(ExecutionTimerConfig {
+                limit: Duration::ZERO,
+                check_interval,
+            }));
+            let result = render_path(UnknownRoot::Input, &[key], &mut || machine.pe_checkpoint());
+            if should_expire {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(ExplainError::Vm(VmError::TimeLimitExceeded { .. }))
+                    ),
+                    "large {short_key:?} key bypassed the rendering deadline: {:?}",
+                    result.as_ref().map(String::len)
+                );
+            } else {
+                assert_eq!(result?, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deployment_unknowns() -> anyhow::Result<()> {
+    let rego = r#"package test
+allow if {
+  input.resource.type == "vm"
+  input.deployment.location != "eastus"
+  input.deployment.targetScope == "resourceGroup"
+}"#;
+    let unknowns = &["deployment.location", "deployment.targetScope"];
+    let input = r#"{"resource": {"type": "vm"}, "deployment": {"tenantId": "t"}}"#;
+    let result = pe(rego, input, unknowns)?;
+    assert_eq!(
+        texts(&result),
+        vec![vec![
+            r#"input.deployment.location != "eastus""#,
+            r#"input.deployment.targetScope == "resourceGroup""#
+        ]]
+    );
+    let input = r#"{"resource": {"type": "storage"}}"#;
+    let result = pe(rego, input, unknowns)?;
+    assert_eq!(result.status, ResidualStatus::Exact);
+    assert!(result.residual_queries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn whole_input_unknown() -> anyhow::Result<()> {
+    let mut vm = vm("package test\nallow if input.role == \"admin\"")?;
+    let mut settings = PartialEvalSettings::default();
+    settings.unknowns = vec![UnknownPath::new(UnknownRoot::Input, [])];
+    vm.set_partial_eval_settings(settings);
+    let result = vm.partial_eval("data.test.allow")?;
+    assert_eq!(texts(&result), vec![vec![r#"input.role == "admin""#]]);
+    vm.set_input(Value::new_object());
+    assert!(matches!(
+        vm.partial_eval("data.test.allow"),
+        Err(ExplainError::UnknownValueSupplied { .. })
+    ));
+    Ok(())
 }
 
 #[test]
@@ -713,6 +1241,34 @@ fn implicit_entry_results_consume_unknowns() -> anyhow::Result<()> {
 }
 
 #[test]
+fn reading_an_unknown_is_unsupported() -> anyhow::Result<()> {
+    let result = pe("package test\nallow if input.u + 1 > 2", "{}", &["u"])?;
+    assert_eq!(result.status, ResidualStatus::Unsupported);
+    assert_eq!(result.result, Value::Undefined);
+    assert!(result.residual_queries.is_empty());
+    assert_eq!(
+        result.warnings,
+        vec![String::from(
+            "partial evaluation unsupported: `Add` reads a value that depends on unknown input at p.rego:2:18"
+        )]
+    );
+    // Without a read of the unknown path the concrete result is exact.
+    let rego = "package test\nallow if input.k + 1 > 1";
+    for (input, want) in [
+        (r#"{"k": 1}"#, Value::from(true)),
+        (r#"{"k": -1}"#, Value::Undefined),
+    ] {
+        let result = pe(rego, input, &["u"])?;
+        assert_eq!(result.status, ResidualStatus::Exact, "{input}");
+        assert_eq!(result.kind, RuleKind::Complete);
+        assert_eq!(result.result, want, "{input}");
+        assert!(result.residual_queries.is_empty());
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+    Ok(())
+}
+
+#[test]
 fn chained_index_skips_keys_after_known_undefined() -> anyhow::Result<()> {
     use crate::rvm::instructions::{ChainedIndexParams, LiteralOrRegister};
 
@@ -1081,6 +1637,43 @@ fn b33_review_32bit_exact_result_survives_unknown_index_completion() -> anyhow::
 }
 
 #[test]
+fn unchecked_unknowns_are_unsupported() -> anyhow::Result<()> {
+    let input = r#"{"k": 1, "user": {"name": "a"}}"#;
+    let unknowns = &["u", "user.role"];
+    let cases = [
+        (
+            "allow if { _v := input.u }",
+            "a value that depends on unknown input is not checked",
+        ),
+        // The supplied part of `input.user` is incomplete.
+        (
+            "allow := input.user",
+            "the rule value depends on unknown input",
+        ),
+    ];
+    for (rules, want) in cases {
+        let result = pe(&format!("package test\n{rules}"), input, unknowns)?;
+        assert_eq!(result.status, ResidualStatus::Unsupported, "{rules}");
+        let want = format!("partial evaluation unsupported: {want} at p.rego:2:");
+        assert!(
+            result.warnings.len() == 1 && result.warnings[0].starts_with(&want),
+            "{rules}: {:?}",
+            result.warnings
+        );
+    }
+    let twins = [
+        ("allow if { _v := input.k }", Value::from(true)),
+        ("allow := input.user.name", Value::from("a")),
+    ];
+    for (rules, want) in twins {
+        let result = pe(&format!("package test\n{rules}"), input, unknowns)?;
+        assert_eq!(result.status, ResidualStatus::Exact, "{rules}");
+        assert_eq!(result.result, want, "{rules}");
+    }
+    Ok(())
+}
+
+#[test]
 fn unknowns_index_values_as_rego_does() -> anyhow::Result<()> {
     use alloc::collections::{BTreeMap, BTreeSet};
     let run = |input: Value, segments: [PathSegment; 2]| {
@@ -1098,34 +1691,27 @@ fn unknowns_index_values_as_rego_does() -> anyhow::Result<()> {
 
     // Rego reads `input.xs[0]` from a number key and `input.s.a` from a set.
     let numbered = Value::from(BTreeMap::from([(Value::from(0), Value::from(1))]));
-    assert_eq!(
-        run(field("xs", numbered), xs0())?,
-        supplied(r#"input["xs"][0]"#)
-    );
+    assert_eq!(run(field("xs", numbered), xs0())?, supplied("input.xs[0]"));
     let set = Value::from(BTreeSet::from([Value::from("a")]));
     let s_a = [PathSegment::Key("s".into()), PathSegment::Key("a".into())];
-    assert_eq!(run(field("s", set), s_a)?, supplied(r#"input["s"]["a"]"#));
+    assert_eq!(run(field("s", set), s_a)?, supplied("input.s.a"));
     Ok(())
 }
 
 #[test]
-fn indexed_unknown_reads_fail_closed() -> anyhow::Result<()> {
-    for (input, unknowns, status, result) in [
+fn indexed_unknown_reads_are_residualized() -> anyhow::Result<()> {
+    for (input, unknowns, result, conditions) in [
         (
             r#"{"xs":[]}"#,
             vec![UnknownPath::new(
                 UnknownRoot::Input,
                 [PathSegment::Key("xs".into()), PathSegment::Index(1)],
             )],
-            ResidualStatus::Unsupported,
             Value::Undefined,
+            vec![vec!["input.xs[1] == 1"]],
         ),
-        (
-            r#"{"xs":[0,1]}"#,
-            vec![],
-            ResidualStatus::Exact,
-            Value::Bool(true),
-        ),
+        (r#"{"xs":[0,1]}"#, vec![], Value::Bool(true), vec![]),
+        (r#"{"xs":[0,2]}"#, vec![], Value::Undefined, vec![]),
     ] {
         let mut machine = vm("package test\nallow if input.xs[1] == 1")?;
         machine.set_input(Value::from_json_str(input)?);
@@ -1133,8 +1719,18 @@ fn indexed_unknown_reads_fail_closed() -> anyhow::Result<()> {
         settings.unknowns = unknowns;
         machine.set_partial_eval_settings(settings);
         let report = machine.partial_eval("data.test.allow")?;
-        assert_eq!(report.status, status, "{report:?}");
+        assert_eq!(report.status, ResidualStatus::Exact, "{report:?}");
         assert_eq!(report.result, result);
+        assert_eq!(texts(&report), conditions);
+        if let Some(query) = report.residual_queries.first() {
+            assert_eq!(query.status, ResidualAlternativeStatus::Exact);
+            assert_eq!(query.value, Value::Bool(true));
+            let condition = &query.conditions[0];
+            assert_eq!(condition.kind, ResidualKind::ConditionHolds);
+            assert_eq!(condition.operator, Some(Operator::Eq));
+            assert_eq!(condition.input_path.as_deref(), Some("input.xs[1]"));
+            assert_eq!(condition.value, Some(Value::from(1)));
+        }
     }
     Ok(())
 }
@@ -1167,7 +1763,7 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
 
     assert_eq!(
         run(vec![context_u()], "{}", Some(r#"{"u": 1}"#))?.map(|_| ()),
-        supplied(r#"context["u"]"#)
+        supplied("context.u")
     );
     run(vec![context_u()], "{}", Some(r#"{"v": 1}"#))?.map_err(anyhow::Error::msg)?;
     // Unlike input, context is undefined until it is set, so null is a value.
@@ -1179,7 +1775,7 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
 
     assert_eq!(
         run(vec![xs0()], r#"{"xs": [5]}"#, None)?.map(|_| ()),
-        supplied(r#"input["xs"][0]"#)
+        supplied("input.xs[0]")
     );
     run(vec![xs0()], r#"{"xs": []}"#, None)?.map_err(anyhow::Error::msg)?;
     // A string key is not the number index.
@@ -1190,13 +1786,46 @@ fn context_and_index_unknowns_are_validated() -> anyhow::Result<()> {
     run(vec![input_u.clone(), context_u()], "{}", None)?.map_err(anyhow::Error::msg)?;
     assert_eq!(
         run(vec![whole(UnknownRoot::Input), input_u], "null", None)?.map(|_| ()),
-        Err(r#"invalid unknown path `input["u"]`: overlaps `input`"#.into())
+        Err("invalid unknown path `input.u`: overlaps `input`".into())
     );
     // Keys are quoted as JSON strings.
     let odd = UnknownPath::input_keys(["a\"b", ""]);
     assert_eq!(
         run(vec![odd.clone(), odd], "{}", None)?.map(|_| ()),
         Err(r#"invalid unknown path `input["a\"b"][""]`: overlaps `input["a\"b"][""]`"#.into())
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_unknown_messages_render_paths() -> anyhow::Result<()> {
+    let message = |unknowns: &[&str], input: &str| {
+        pe(TWO_CONDITIONS, input, unknowns)
+            .err()
+            .map(|e| e.to_string())
+    };
+    assert_eq!(
+        message(&["user", "user.role"], "{}").as_deref(),
+        Some("invalid unknown path `input.user.role`: overlaps `input.user`")
+    );
+    assert_eq!(
+        message(&["a.b"], r#"{"a": {"b": 1}}"#).as_deref(),
+        Some("a value is supplied for unknown path `input.a.b`")
+    );
+    assert_eq!(message(&["a.b"], r#"{"a.b": 1}"#), None);
+    // A key that is not an identifier is quoted.
+    let mut vm = vm(TWO_CONDITIONS)?;
+    vm.set_input(Value::from_json_str(r#"{"a.b": {"in": 1}}"#)?);
+    let mut settings = PartialEvalSettings::default();
+    settings.unknowns = vec![UnknownPath::input_keys(["a.b", "in"])];
+    vm.set_partial_eval_settings(settings);
+    assert_eq!(
+        vm.partial_eval("data.test.allow")
+            .err()
+            .map(|e| e.to_string()),
+        Some(String::from(
+            r#"a value is supplied for unknown path `input["a.b"]["in"]`"#
+        ))
     );
     Ok(())
 }
