@@ -2733,7 +2733,8 @@ fn partial_eval_transient_shadow_paths_are_budgeted() {
             }];
             vm.set_partial_eval_settings(settings);
             vm.set_memory_budget_config(Some(MemoryBudgetConfig {
-                limit: NonZeroU64::new(if move_prefix { 80 * 1024 } else { 64 * 1024 }).unwrap(),
+                // Validation no longer retains an extra copy of the declared key.
+                limit: NonZeroU64::new(if move_prefix { 48 * 1024 } else { 64 * 1024 }).unwrap(),
             }));
             let result = vm.partial_eval("entry");
             if short_key {
