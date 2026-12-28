@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(rvm)* Loading a replacement program cancels suspended execution and clears evaluation-local caches and invocation identities, including without a configured memory budget.
 - *(explain)* Undefined-argument function calls do not report invocation or cache-use events for non-function targets in malformed bytecode.
 - *(explain)* Check execution deadlines between package providers warmed by direct rule references or evaluated from default-only rules.
+- *(rvm)* Rego `__builtin_host_await` calls with an undefined argument or identifier are undefined, like other calls, instead of asking the host (and consuming a response) or failing with a missing response. The `HostAwait` instruction itself, and Azure Policy existence lookups, are unchanged.
 
 ## [0.15.0](https://github.com/microsoft/regorus/compare/regorus-v0.14.1...regorus-v0.15.0) - 2026-11-07
 
